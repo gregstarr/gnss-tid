@@ -9,6 +9,7 @@ from gnss_tid.simulate import (
     AnalyticalTECForwardModel,
     OrbitGNSSSampler,
     PlanarWave,
+    RandomSpatialSampler,
     Scenario,
     Source,
     build_rx_metadata_from_ecef,
@@ -252,3 +253,114 @@ class TestOrbitGNSSSampler:
         )
         with pytest.raises(ValueError, match="no rays above"):
             sampler.sample(REF, proj)
+
+
+class TestRandomSpatialSampler:
+    """Log-Gaussian Cox-process local point sampling."""
+
+    def make_sampler(self, **overrides):
+        """Build a compact scheduled random spatial sampler.
+
+        Args:
+            **overrides: Sampler options replacing the test defaults.
+
+        Returns:
+            Configured :class:`RandomSpatialSampler` instance.
+        """
+        options = {
+            "mean_density": 0.01,
+            "correlation_length_km": 30.0,
+            "contrast": 1.0,
+            "seed": 42,
+            "start_time": "2025-01-01T00:00:00",
+            "end_time": "2025-01-01T00:09:00",
+            "cadence_s": 60.0,
+            "xlim": (-50.0, 50.0),
+            "ylim": (-50.0, 50.0),
+        }
+        options.update(overrides)
+        return RandomSpatialSampler(**options)
+
+    def test_seed_reproducibly_generates_local_observations(self):
+        """Verify a seed fully determines sampled locations and epochs."""
+        first = self.make_sampler().sample(REF)
+        second = self.make_sampler().sample(REF)
+        assert first.obs["obs_id"].is_unique
+        np.testing.assert_array_equal(first.obs.to_numpy(), second.obs.to_numpy())
+
+    def test_zero_contrast_produces_uniform_density(self):
+        """Verify zero contrast removes spatial and temporal density variation."""
+        sampler = self.make_sampler(contrast=0.0)
+        times = np.array([0.0, 60.0, 3600.0])[:, None, None]
+        density, _x_edges, _y_edges = sampler._density_cells(times)
+        np.testing.assert_allclose(density, sampler.mean_density)
+
+    def test_density_evolves_smoothly_and_reproducibly_in_time(self):
+        """Verify nearby epochs share a field that evolves over its time scale."""
+        sampler = self.make_sampler(correlation_time_s=1800.0)
+        times = np.array([1735689600.0, 1735689601.0, 1735696800.0])[:, None, None]
+        density, _x_edges, _y_edges = sampler._density_cells(times)
+        repeated, _, _ = self.make_sampler(correlation_time_s=1800.0)._density_cells(
+            times
+        )
+        np.testing.assert_array_equal(density, repeated)
+        nearby_change = np.linalg.norm(density[1] - density[0])
+        later_change = np.linalg.norm(density[2] - density[0])
+        assert nearby_change > 0
+        assert later_change > 100 * nearby_change
+        np.testing.assert_allclose(density.mean(axis=(-2, -1)), sampler.mean_density)
+        assert np.all(np.isfinite(density) & (density > 0))
+
+    def test_density_time_scale_controls_evolution(self):
+        """Verify a shorter temporal scale changes density faster near time zero."""
+        times = np.array([0.0, 60.0])[:, None, None]
+        slow, _, _ = self.make_sampler(correlation_time_s=1800.0)._density_cells(times)
+        fast, _, _ = self.make_sampler(correlation_time_s=60.0)._density_cells(times)
+        np.testing.assert_array_equal(slow[0], fast[0])
+        assert np.linalg.norm(fast[1] - fast[0]) > np.linalg.norm(slow[1] - slow[0])
+
+    def test_mean_count_matches_requested_density(self):
+        """Verify Poisson draws have the configured domain-average density."""
+        sampler = self.make_sampler(contrast=0.8)
+        samples = sampler.sample(REF)
+        area = 100.0 * 100.0
+        expected_per_epoch = sampler.mean_density * area
+        observed_per_epoch = len(samples.obs) / 10
+        np.testing.assert_allclose(observed_per_epoch, expected_per_epoch, rtol=0.25)
+
+    def test_locations_redraw_at_each_epoch(self):
+        """Verify the evolving density field yields fresh positions per epoch."""
+        samples = self.make_sampler(mean_density=0.05).sample(REF)
+        first = samples.obs.loc[samples.obs["t_seconds"] == 0.0, ["x", "y"]]
+        second = samples.obs.loc[samples.obs["t_seconds"] == 60.0, ["x", "y"]]
+        assert not first.reset_index(drop=True).equals(second.reset_index(drop=True))
+
+    def test_forward_model_accepts_random_point_samples(self):
+        """Verify random local observations use the GNSS point-model path."""
+        samples = self.make_sampler().sample(REF)
+        scenario = Scenario((Source(PlanarWave(300.0, 1800.0), None, 1.0),), REF)
+        field = AnalyticalTECForwardModel(scenario, np.arange(2)).measure(samples)
+        assert field.dims == ("trial", "obs")
+        assert field.sizes["obs"] == len(samples.obs)
+
+    def test_validation_rejects_invalid_sampling_settings(self):
+        """Verify density, contrast, bounds, and schedule validation."""
+        with pytest.raises(ValueError, match="mean_density"):
+            self.make_sampler(mean_density=0.0)
+        with pytest.raises(ValueError, match="contrast"):
+            self.make_sampler(contrast=-1.0)
+        with pytest.raises(ValueError, match="xlim"):
+            self.make_sampler(xlim=(1.0, 1.0))
+
+    @pytest.mark.parametrize("time_scale", [0.0, -1.0, np.nan, np.inf])
+    def test_validation_rejects_invalid_temporal_scale(self, time_scale):
+        """Reject nonfinite or nonpositive temporal correlation scales.
+
+        Args:
+            time_scale: Invalid temporal correlation scale in seconds.
+
+        Returns:
+            None. Asserts sampler construction raises ValueError.
+        """
+        with pytest.raises(ValueError, match="correlation_time_s"):
+            self.make_sampler(correlation_time_s=time_scale)

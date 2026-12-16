@@ -1,20 +1,47 @@
 defaults:
-  - client: sagan
+  - client: laptop
+  - experiment: default
   - _self_
 
-block_size: 32
-step_size: 8
-nfft: 128
-norm: patch
-wave_type: spherical
+# Simulate and reconstruct images. Enable estimate to also run the detector.
+n_trials: 10
+estimate: false
+generation_batch_size: 2
 
-n_trials: 1200
-batch_size: 20
-save: true
+scenario:
+  sources:
+    - wave:
+        type: planar               # planar | circular | spherical alias
+        wavelength_km: [150, 400]
+        period_min: [15, 45]
+        direction_deg: [0, 360]    # planar only; 0 = +x
+        amplitude_tecu: 0.15
+      envelope:
+        type: gaussian
+        sigma_u_km: [250, 450]
+        sigma_v_km: [450, 750]
+        center_u_km: [0, 300]
+        speed_ratio: [0.7, 1.1]
+        spreading_epsilon: [0.0, 0.4]
+
+sampler:
+  type: random_spatial
+  mean_density: 0.002             # observations / km^2
+  correlation_length_km: 300
+  correlation_time_s: 1800         # density-field evolution timescale (seconds)
+  contrast: 1.0                   # 0 gives uniform density
+  xlim: [-1500, 1500]
+  ylim: [-1500, 1500]
+
+image:
+  image_maker:
+    _target_: gnss_tid.image.ScipyRbfImageMaker
+    hres: 20
+    hp_freq: .01
+    neighbor_radius: 60.0
+    neighbors: 20
+    kernel: multiquadric
+    smoothing: .25
 
 hydra:
-  job_logging:
-    formatters:
-      simple:
-        datefmt: '%Y-%m-%d %H:%M:%S'
-        fmt: "[%(asctime)s][%(name)s][%(levelname)s] %(message)s"
+  output_subdir: null

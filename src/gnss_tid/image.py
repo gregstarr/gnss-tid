@@ -7,6 +7,7 @@ import xarray
 from joblib import Parallel, delayed
 from metpy import interpolate as mtpi
 from scipy.interpolate import RBFInterpolator
+from scipy.signal import convolve2d
 from scipy.spatial import cKDTree
 from skimage import filters
 
@@ -78,11 +79,32 @@ class ImageMakerBase(ABC):
             ]
         )
         x, y = proj.convert_from_spherical(perim_lat, perim_lon)
+        self.initialize_from_cartesian_bounds((x.min(), x.max()), (y.min(), y.max()))
+
+    def initialize_from_cartesian_bounds(
+        self, xlim: tuple[float, float], ylim: tuple[float, float]
+    ) -> None:
+        """Initialize a local Cartesian interpolation grid without a physical shell.
+
+        Args:
+            xlim: Finite increasing x bounds in projected kilometers.
+            ylim: Finite increasing y bounds in projected kilometers.
+
+        Returns:
+            None; sets points, shape, xp, yp, and area metadata without imaging.
+        """
+        for name, bounds in (("xlim", xlim), ("ylim", ylim)):
+            if (
+                len(bounds) != 2
+                or not np.isfinite(bounds).all()
+                or bounds[0] >= bounds[1]
+            ):
+                raise ValueError(f"{name} must contain two finite increasing values")
         boundary_coords = {
-            "west": float(x.min()),
-            "east": float(x.max()),
-            "south": float(y.min()),
-            "north": float(y.max()),
+            "west": float(xlim[0]),
+            "east": float(xlim[1]),
+            "south": float(ylim[0]),
+            "north": float(ylim[1]),
         }
         for k, v in boundary_coords.items():
             logger.info("image boundary %s: %.2f", k, v)
@@ -101,6 +123,30 @@ class ImageMakerBase(ABC):
         """Return interpolated values at ``self.points`` as a flat array."""
 
     def __call__(self, x: np.ndarray, y: np.ndarray, tec: np.ndarray) -> xarray.Dataset:
+        """Return image and density on initialized ``(y, x)`` grid coordinates.
+
+        Args:
+            x, y: Paired concrete observation coordinates in kilometers.
+            tec: Concrete observation values in TECU.
+
+        Returns:
+            Dataset containing image and smoothed density, both on ``(y, x)``.
+        """
+        img = self.image_only(x, y, tec)
+        img = xarray.DataArray(img, coords=[self.yp, self.xp], dims=["y", "x"])
+        w = self.get_data_density(x, y, self.neighbor_radius)
+        return xarray.Dataset({"image": img, "density": w})
+
+    def image_only(self, x: np.ndarray, y: np.ndarray, tec: np.ndarray) -> np.ndarray:
+        """Interpolate and filter one complete frame without computing density.
+
+        Args:
+            x, y: Paired concrete observation coordinates in kilometers.
+            tec: Concrete observation values in TECU.
+
+        Returns:
+            NumPy image with initialized ``shape`` and complete filter boundaries.
+        """
         if self.points is None:
             raise RuntimeError(
                 "ImageMaker not initialized; call initialize_from_bounds() first"
@@ -110,9 +156,7 @@ class ImageMakerBase(ABC):
         img[np.isnan(img)] = 0
         if self.hp_freq is not None:
             img = filters.butterworth(img, self.hp_freq, high_pass=True)
-        img = xarray.DataArray(img, coords=[self.yp, self.xp], dims=["y", "x"])
-        w = self.get_data_density(x, y, self.neighbor_radius)
-        return xarray.Dataset({"image": img, "density": w})
+        return img
 
     def get_data_density(
         self, x: np.ndarray, y: np.ndarray, threshold: float
@@ -136,8 +180,10 @@ class ImageMakerBase(ABC):
         radius = np.nextafter(threshold, -np.inf)
         n = tree.query_ball_point(self.points, radius, return_length=True)
         w = n.reshape(self.shape)
-        density = xarray.DataArray(w, coords=[self.yp, self.xp], dims=["y", "x"])
-        return density.rolling(x=7, y=7, center=True).mean()
+        # Counts are finite. NaN padding preserves the centered rolling mean's
+        # requirement for a complete 7 x 7 neighborhood, even on tiny grids.
+        density = convolve2d(w, np.ones((7, 7)), mode="same", fillvalue=np.nan) / 49
+        return xarray.DataArray(density, coords=[self.yp, self.xp], dims=["y", "x"])
 
 
 class MetpyImageMaker(ImageMakerBase):

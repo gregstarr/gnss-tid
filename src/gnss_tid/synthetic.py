@@ -1,164 +1,150 @@
+"""Legacy SNR-based grid experiments using the analytical wave model.
+
+New experiments should use gnss_tid.simulate for seeded absolute TECU noise,
+independent sampling geometry and canonical (trial, time, y, x) images.
+"""
+
 import dask.array as da
 import numpy as np
-import pandas
+import pandas as pd
 import xarray as xr
 from numpy.typing import ArrayLike
 
+from .simulate import CircularWave, PlanarWave, Scenario, Source
+
 
 def spherical_model(
-    time: pandas.DatetimeIndex | None = None,
+    time: pd.DatetimeIndex | None = None,
     center: ArrayLike = (100, 100),
-    snr_lim=[-6, 6],
-    lam_lim=[150, 400],
-    tau_lim=[10, 50],
+    snr_lim=(-6, 6),
+    lam_lim=(150, 400),
+    tau_lim=(10, 50),
     n_trials=10,
     xlim: ArrayLike = (-1000, 1000),
     ylim: ArrayLike = (-1000, 1000),
     hres: float = 20,
     batch_size: int = 20,
-) -> xr.DataArray:
-    if time is None:
-        time = pandas.date_range("2025-01-01", "2025-01-01T01:00:00", freq="60s")
+) -> xr.Dataset:
+    """Generate historical circular wave images with SNR-scaled noise.
 
-    # don't chunk trial=1 for "generation + write" workflows with many trials. trial=1
-    # creates thousands of tiny blocks, which inflates the task graph and slows scheduling.
-    # Use a reasonable batch size (e.g., 20–100) to keep graph size and overhead down.
-    batch_size = min(batch_size, n_trials)
+    Args:
+        time: Datetime index, defaulting to one hour at one-minute cadence.
+        center: Source x and y in km.
+        snr_lim: Uniform SNR bounds in dB.
+        lam_lim: Uniform wavelength bounds in km.
+        tau_lim: Uniform period bounds in minutes.
+        n_trials: Number of trials.
+        xlim: East-west extent in km.
+        ylim: North-south extent in km.
+        hres: Grid spacing in km.
+        batch_size: Maximum trial chunk size.
 
-    trials = np.arange(0, n_trials)
-
-    # keep per-trial parameters as simple NumPy (then chunk once). Using
-    # da.random(..., chunks=1) for these made the graph larger because it adds RNG tasks
-    # (and chunks=1 adds one chunk per trial). These arrays are small, so NumPy is fine.
-    snr = xr.DataArray(
-        np.random.rand(n_trials) * (snr_lim[1] - snr_lim[0]) + snr_lim[0],
-        coords=[("trial", trials)],
-    ).chunk(trial=batch_size)
-    lam = xr.DataArray(
-        np.random.rand(n_trials) * (lam_lim[1] - lam_lim[0]) + lam_lim[0],
-        coords=[("trial", trials)],
-    ).chunk(trial=batch_size)
-    tau = xr.DataArray(
-        np.random.rand(n_trials) * (tau_lim[1] - tau_lim[0]) + tau_lim[0],
-        coords=[("trial", trials)],
-    ).chunk(trial=batch_size)
-
-    # Important: x/y/t are "broadcast drivers" for the big (trial,time,x,y) arrays.
-    # Even if they're small 1-D vectors, making them dask-backed prevents eager broadcast
-    # intermediates (like r) and avoids repeatedly embedding NumPy constants into many tasks,
-    # which can bloat the serialized graph sent to the scheduler.
-    xlab = np.arange(xlim[0], xlim[1] + hres, hres)
-    ylab = np.arange(ylim[0], ylim[1] + hres, hres)
-    x = xr.DataArray(da.from_array(xlab, chunks=-1), coords=[("x", xlab)])
-    y = xr.DataArray(da.from_array(ylab, chunks=-1), coords=[("y", ylab)])
-    r = da.hypot(x - center[0], y - center[1]).rename("r")
-    # We keep t numeric (seconds) instead of leaning on heavy datetime ops in the graph.
-    # (Datetime arithmetic/total_seconds can create extra graph overhead.)
-    t = xr.DataArray(
-        da.from_array((time - time[0]).total_seconds().values, chunks=-1),
-        coords=[("time", time)],
+    Returns:
+        Dataset with smoothed image and constant density on (x, y, trial, time),
+        Cartesian x/y, datetime time, integer trial and snr, lam, tau coordinates
+        on trial. The center is stored in dataset attributes.
+    """
+    return _legacy_grid(
+        time, center, snr_lim, lam_lim, tau_lim, n_trials, xlim, ylim, hres, batch_size
     )
-
-    phase_speed = lam * 1000 / (tau * 60)
-    cycle = (r - (phase_speed / 1000) * t) / lam
-    tec = da.cos(2 * np.pi * cycle)
-    noise_factor = da.sqrt((10 ** (snr / (-10))) / 2)
-    noise = (
-        xr.DataArray(
-            da.random.normal(size=tec.shape, chunks=tec.data.chunksize),
-            dims=tec.dims,
-            coords=tec.coords,
-        )
-        * noise_factor
-    )
-    noisy_tec = tec + noise
-    density = xr.ones_like(noisy_tec, chunks=noisy_tec.chunks) * 20
-
-    # Rolling median was the big offender for graph/task explosion; rolling mean is much
-    # friendlier (decomposable reduction, much more fuseable in dask). rechunk after the
-    # rolling op because otherwise xarray or dask changes the chunk layout
-    noisy_tec = (
-        noisy_tec.rolling(x=3, y=3, center=True, min_periods=1)
-        .mean()
-        .chunk(x=-1, y=-1, time=-1, trial=batch_size)
-    )
-    data = (
-        xr.Dataset({"image": noisy_tec, "density": density})
-        .assign_attrs(center=center)
-        .assign_coords(snr=snr, lam=lam, tau=tau)
-    )
-
-    return data
 
 
 def planar_model(
-    time: pandas.DatetimeIndex | None = None,
-    snr_lim=[-6, 6],
-    lam_lim=[150, 400],
-    tau_lim=[10, 50],
+    time: pd.DatetimeIndex | None = None,
+    snr_lim=(-6, 6),
+    lam_lim=(150, 400),
+    tau_lim=(10, 50),
     n_trials=10,
     xlim: ArrayLike = (-1000, 1000),
     ylim: ArrayLike = (-1000, 1000),
     hres: float = 20,
     batch_size: int = 20,
-) -> xr.DataArray:
-    if time is None:
-        time = pandas.date_range("2025-01-01", "2025-01-01T01:00:00", freq="60s")
+) -> xr.Dataset:
+    """Generate historical planar wave images with SNR-scaled noise.
 
+    Args:
+        time: Datetime index, defaulting to one hour at one-minute cadence.
+        snr_lim: Uniform SNR bounds in dB.
+        lam_lim: Uniform wavelength bounds in km.
+        tau_lim: Uniform period bounds in minutes.
+        n_trials: Number of trials.
+        xlim: East-west extent in km.
+        ylim: North-south extent in km.
+        hres: Grid spacing in km.
+        batch_size: Maximum trial chunk size.
+
+    Returns:
+        Dataset with smoothed image and constant density on (trial, x, y, time),
+        Cartesian x/y, datetime time, integer trial and snr, lam, tau, dir
+        coordinates on trial. Directions are in radians.
+    """
+    return _legacy_grid(
+        time, None, snr_lim, lam_lim, tau_lim, n_trials, xlim, ylim, hres, batch_size
+    )
+
+
+def _legacy_grid(
+    time, center, snr_lim, lam_lim, tau_lim, n_trials, xlim, ylim, hres, batch_size
+):
+    """Preserve the original random streams, units, and smoothing for both wrappers.
+
+    Args:
+        time: Requested DatetimeIndex or None for the historical schedule.
+        center: Circular source location in km, or None for a planar wave.
+        snr_lim: Signal-to-noise bounds in dB.
+        lam_lim: Wavelength bounds in km.
+        tau_lim: Period bounds in minutes.
+        n_trials: Number of wave realizations.
+        xlim: Cartesian x limits in km.
+        ylim: Cartesian y limits in km.
+        hres: Grid resolution in km.
+        batch_size: Requested trial chunk size.
+
+    Returns:
+        Dataset with image and density indexed by x, y, time and trial in the
+        legacy order. Trial coordinates include snr, lam, tau and planar dir.
+    """
+    if time is None:
+        time = pd.date_range("2025-01-01", periods=61, freq="60s")
     batch_size = min(batch_size, n_trials)
 
-    trials = np.arange(0, n_trials)
-
-    snr = xr.DataArray(
-        np.random.rand(n_trials) * (snr_lim[1] - snr_lim[0]) + snr_lim[0],
-        coords=[("trial", trials)],
-    ).chunk(trial=batch_size)
-    lam = xr.DataArray(
-        np.random.rand(n_trials) * (lam_lim[1] - lam_lim[0]) + lam_lim[0],
-        coords=[("trial", trials)],
-    ).chunk(trial=batch_size)
-    tau = xr.DataArray(
-        np.random.rand(n_trials) * (tau_lim[1] - tau_lim[0]) + tau_lim[0],
-        coords=[("trial", trials)],
-    ).chunk(trial=batch_size)
-    direction = xr.DataArray(
-        np.random.random(n_trials) * 2 * np.pi,
-        coords=[("trial", trials)],
-    ).chunk(trial=batch_size)
-
-    xlab = np.arange(xlim[0], xlim[1] + hres, hres)
-    ylab = np.arange(ylim[0], ylim[1] + hres, hres)
-    x = xr.DataArray(da.from_array(xlab, chunks=-1), coords=[("x", xlab)])
-    y = xr.DataArray(da.from_array(ylab, chunks=-1), coords=[("y", ylab)])
-    t = xr.DataArray(
-        da.from_array((time - time[0]).total_seconds().values, chunks=-1),
-        coords=[("time", time)],
-    )
-
-    k = da.exp(1j * direction) * 2 * np.pi / lam
-    r = x + 1j * y
-    w = 2 * np.pi / (tau * 60)
-    arg = (k.conj() * r).real - w * t
-    tec = da.cos(arg)
-    noise_factor = da.sqrt((10 ** (snr / (-10))) / 2)
-    noise = (
-        xr.DataArray(
-            da.random.normal(size=tec.shape, chunks=tec.data.chunksize),
-            dims=tec.dims,
-            coords=tec.coords,
+    def draw(bounds):
+        """Return a uniform DataArray on trial labels 0..n_trials-1 for numeric bounds."""
+        values = np.random.uniform(*bounds, size=n_trials)
+        return xr.DataArray(values, coords=[("trial", np.arange(n_trials))]).chunk(
+            trial=batch_size
         )
-        * noise_factor
-    )
-    noisy_tec = tec + noise
-    density = xr.ones_like(noisy_tec, chunks=noisy_tec.chunks) * 20
 
-    noisy_tec = (
-        noisy_tec.rolling(x=3, y=3, center=True, min_periods=1)
-        .mean()
-        .chunk(x=-1, y=-1, time=-1, trial=batch_size)
+    snr, lam, tau = draw(snr_lim), draw(lam_lim), draw(tau_lim)
+    coordinates = {"snr": snr, "lam": lam, "tau": tau}
+    if center is None:
+        coordinates["dir"] = draw((0, 2 * np.pi))
+        wave = PlanarWave(lam, tau * 60, direction_rad=coordinates["dir"])
+    else:
+        wave = CircularWave(lam, tau * 60, center_km=tuple(center))
+    x = np.arange(xlim[0], xlim[1] + hres, hres)
+    y = np.arange(ylim[0], ylim[1] + hres, hres)
+    seconds = (time - time[0]).total_seconds().values
+    scenario = Scenario((Source(wave, None, 1.0),), time[0].to_datetime64())
+    signal = scenario.evaluate(
+        xr.DataArray(da.from_array(x, chunks=-1), coords=[("x", x)]),
+        xr.DataArray(da.from_array(y, chunks=-1), coords=[("y", y)]),
+        xr.DataArray(da.from_array(seconds, chunks=-1), coords=[("time", time)]),
     )
-    data = xr.Dataset({"image": noisy_tec, "density": density}).assign_coords(
-        snr=snr, lam=lam, tau=tau, dir=direction
+    if center is not None:
+        signal = signal.transpose("x", "y", "trial", "time")
+    noise = xr.DataArray(
+        da.random.normal(size=signal.shape, chunks=signal.data.chunksize),
+        dims=signal.dims,
+        coords=signal.coords,
     )
-
-    return data
+    field = signal + noise * np.sqrt(10 ** (-snr / 10) / 2)
+    image = field.rolling(x=3, y=3, center=True, min_periods=1).mean()
+    return xr.Dataset(
+        {
+            "image": image.chunk(x=-1, y=-1, time=-1, trial=batch_size),
+            "density": xr.full_like(field, 20),
+        },
+        coords=coordinates,
+        attrs={} if center is None else {"center": center},
+    )

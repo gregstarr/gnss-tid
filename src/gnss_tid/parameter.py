@@ -341,6 +341,28 @@ def estimate_parameters_dask(
     density_threshold: int = 5,
     chunk_mem: float = 200 * 2**20,
 ):
+    """Estimate wave parameters lazily from a regular image time series.
+
+    Args:
+        data: Dask-backed dataset with image and optional density on
+            (time, y, x) or (trial, time, y, x), with datetime time, spatial
+            coordinates x and y in km, and optional global trial labels.
+        Nfft: Size of each zero-padded spatial Fourier transform.
+        block_size: Width of each square patch in pixels.
+        step_size: Stride between patch centers in pixels.
+        smooth_win: Temporal frequency smoothing length in frames.
+        kaiser_beta: Shape of the spatial Kaiser window.
+        normalize: Normalization over each image or patch, or None.
+        q_threshold: Spectral power quantile for the signal mask.
+        density_threshold: Minimum density of retained image pixels.
+        chunk_mem: Target working memory in bytes per computation block.
+
+    Returns:
+        Dataset of period, wavelength, phase_velocity, power_threshold,
+        S0, S2, power_signal, power_noise, and power_total on (time, py, px)
+        with the optional leading trial dimension. Coordinates retain input
+        time and trial labels and patch centers py, px in km.
+    """
     img = data.image.astype("float32")
     if "density" in data:
         img = img.where(data.density >= density_threshold, 0)
@@ -455,37 +477,24 @@ def estimate_parameters_dask(
     if with_trials:
         dims = ["trial", *dims]
         coords["trial"] = trial_vals
-        params = xr.Dataset(
-            data_vars={
-                "period": (dims, period),
-                "wavelength": (dims, wavelength),
-                "phase_velocity": (dims, phase_velocity),
-                "power_threshold": (dims, power_threshold),
-                "S0": (dims, S0),
-                "S2": (dims, S2),
-                "power_signal": (dims, power_signal),
-                "power_noise": (dims, power_noise),
-                "power_total": (dims, power_total),
-            },
-            coords=coords,
-        )
-        params = params.chunk(trial=10, time=-1, px=-1, py=-1)
-    else:
-        params = xr.Dataset(
-            data_vars={
-                "period": (dims, period[0]),
-                "wavelength": (dims, wavelength[0]),
-                "phase_velocity": (dims, phase_velocity[0]),
-                "power_threshold": (dims, power_threshold[0]),
-                "S0": (dims, S0[0]),
-                "S2": (dims, S2[0]),
-                "power_signal": (dims, power_signal[0]),
-                "power_noise": (dims, power_noise[0]),
-                "power_total": (dims, power_total[0]),
-            },
-            coords=coords,
-        )
-        params = params.chunk(time=-1, px=-1, py=-1)
+    fields = {
+        "period": period,
+        "wavelength": wavelength,
+        "phase_velocity": phase_velocity,
+        "power_threshold": power_threshold,
+        "S0": S0,
+        "S2": S2,
+        "power_signal": power_signal,
+        "power_noise": power_noise,
+        "power_total": power_total,
+    }
+    params = xr.Dataset(
+        {
+            name: (dims, values if with_trials else values[0])
+            for name, values in fields.items()
+        },
+        coords=coords,
+    ).chunk(time=-1, px=-1, py=-1)
 
     log_ntasks("phase velocity final chunk", params.phase_velocity.data)
     return params

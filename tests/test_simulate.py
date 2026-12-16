@@ -4,6 +4,7 @@ import numpy as np
 import pandas as pd
 import pytest
 import xarray as xr
+from dask import array as da
 
 from gnss_tid import simulate
 from gnss_tid.simulate import (
@@ -12,6 +13,7 @@ from gnss_tid.simulate import (
     GaussianEnvelope,
     GridSampler,
     PlanarWave,
+    RandomFieldEnvelope,
     Scenario,
     Source,
 )
@@ -24,7 +26,7 @@ def make_scenario(wave=None, envelope=None, amplitude=1.0):
 
     Args:
         wave: Optional pre-built wave.
-        envelope: Optional Gaussian envelope.
+        envelope: Optional amplitude envelope.
         amplitude: Source amplitude in TECU.
 
     Returns:
@@ -179,6 +181,28 @@ class TestSpreading:
         amp = env.amplitude(u, v, np.array([3600.0]), 300.0 / 1800.0)
         np.testing.assert_allclose(amp[0], 2 ** (-0.25))
 
+    def test_localized_planar_packet_spreads_in_both_directions(self):
+        """Verify planar packets use two-dimensional spreading normalization."""
+        scenario = make_scenario(
+            PlanarWave(300.0, 1800.0),
+            GaussianEnvelope(350.0, 600.0, speed_ratio=0.0, spreading_time_s=1800.0),
+        )
+        amplitude = scenario.evaluate(
+            np.array([0.0]), np.array([0.0]), np.array([1800.0])
+        )
+        np.testing.assert_allclose(amplitude[0], 1 / np.sqrt(2))
+
+    def test_transverse_width_spreads_for_localized_planar_packet(self):
+        """Verify transverse decay weakens when planar spreading is enabled."""
+        env = GaussianEnvelope(100.0, 100.0, speed_ratio=0.0, spreading_time_s=1000.0)
+        at_start = env.amplitude(
+            np.array([0.0]), np.array([300.0]), np.array([0.0]), 1.0, True
+        )
+        at_spreading_time = env.amplitude(
+            np.array([0.0]), np.array([300.0]), np.array([1000.0]), 1.0, True
+        )
+        assert at_spreading_time[0] > at_start[0]
+
     def test_unit_prefactor_without_spreading(self):
         """Verify no spreading gives constant width and unit prefactor."""
         env = GaussianEnvelope(350.0, 600.0, speed_ratio=0.0, spreading_time_s=None)
@@ -221,6 +245,67 @@ class TestSpreading:
         i1 = np.trapezoid(e1**2, u)
         np.testing.assert_allclose(i1 / i0, 1.0, rtol=1e-6)
         np.testing.assert_allclose(e1.max() / e0.max(), 2 ** (-0.25), rtol=1e-6)
+
+
+# ---------------------------------------------------------------------------
+# Random-field envelope
+# ---------------------------------------------------------------------------
+
+
+class TestRandomFieldEnvelope:
+    """Random-field envelopes are seeded, positive, and smoothly advected."""
+
+    def test_seeded_field_is_reproducible_and_bounded(self):
+        """Verify equal seeds reproduce bounded positive envelope values."""
+        u, v, t = np.meshgrid(
+            np.linspace(-500.0, 500.0, 15),
+            np.linspace(-500.0, 500.0, 13),
+            np.array([0.0, 300.0]),
+            indexing="ij",
+        )
+        first = RandomFieldEnvelope(300.0, 1800.0, coverage=0.4, seed=42)
+        same = RandomFieldEnvelope(300.0, 1800.0, coverage=0.4, seed=42)
+        other = RandomFieldEnvelope(300.0, 1800.0, coverage=0.4, seed=7)
+        a = first.amplitude(u, v, t, phase_speed=0.2)
+        b = same.amplitude(u, v, t, phase_speed=0.2)
+        c = other.amplitude(u, v, t, phase_speed=0.2)
+        np.testing.assert_allclose(a, b)
+        assert np.all((a > 0.0) & (a < 1.0))
+        assert not np.allclose(a, c)
+
+    def test_propagating_field_is_stationary_field_in_moving_frame(self):
+        """Verify propagation shifts the field along +u without changing it."""
+        phase_speed = 0.2
+        u = np.linspace(-500.0, 500.0, 21)
+        v = np.linspace(-300.0, 300.0, 21)
+        t = np.full_like(u, 900.0)
+        stationary = RandomFieldEnvelope(300.0, 2400.0, seed=3)
+        propagating = RandomFieldEnvelope(300.0, 2400.0, motion="propagating", seed=3)
+        expected = stationary.amplitude(u, v, t, phase_speed)
+        observed = propagating.amplitude(u + phase_speed * t, v, t, phase_speed)
+        np.testing.assert_allclose(observed, expected)
+
+    def test_scenario_evaluates_lazily_on_labeled_grid(self):
+        """Verify a random envelope works through the xarray/Dask path."""
+        scenario = make_scenario(
+            envelope=RandomFieldEnvelope(300.0, 1800.0, motion="propagating", seed=4)
+        )
+        x = xr.DataArray(da.from_array(np.linspace(-200, 200, 5)), dims="x")
+        y = xr.DataArray(da.from_array(np.linspace(-200, 200, 4)), dims="y")
+        t = xr.DataArray(da.from_array(np.array([0.0, 300.0])), dims="time")
+        field = scenario.evaluate(x, y, t)
+        assert field.dims == ("x", "y", "time")
+        assert hasattr(field.data, "compute")
+        assert np.all(np.isfinite(field.compute()))
+
+    def test_validation_rejects_invalid_parameters(self):
+        """Verify random-field parameter validation has clear boundaries."""
+        with pytest.raises(ValueError, match="correlation_length_km"):
+            RandomFieldEnvelope(0.0, 1800.0)
+        with pytest.raises(ValueError, match="coverage"):
+            RandomFieldEnvelope(300.0, 1800.0, coverage=1.0)
+        with pytest.raises(ValueError, match="motion"):
+            RandomFieldEnvelope(300.0, 1800.0, motion="drifting")
 
 
 # ---------------------------------------------------------------------------
@@ -533,6 +618,64 @@ class TestParameterSampling:
             scenario.sources[0].wave.wavelength_km, float
         )
 
+    def test_sampled_envelope_parameters_evaluate(self):
+        """Verify trial-indexed envelope parameters evaluate without ambiguity."""
+        base = make_scenario(
+            PlanarWave(300.0, 1800.0),
+            GaussianEnvelope(350.0, 600.0, center_u_km=0.0, spreading_time_s=3600.0),
+        )
+        scenario = simulate.sample_parameters(
+            base,
+            3,
+            1,
+            {
+                "0.sigma_u_km": [250, 450],
+                "0.sigma_v_km": [450, 750],
+                "0.speed_ratio": [0.7, 1.1],
+                "0.center_u_km": [0, 300],
+                "0.spreading_time_s": [1800, 5400],
+            },
+        )
+        samples = GridSampler(
+            "2025-01-01T00:00:00",
+            "2025-01-01T00:01:00",
+            60.0,
+            (-50, 50),
+            (-50, 50),
+            50.0,
+        ).sample(REF)
+        field = AnalyticalTECForwardModel(scenario, np.arange(3)).measure(samples)
+        assert field.dims == ("trial", "time", "y", "x")
+        assert np.all(np.isfinite(field.compute()))
+
+    def test_spreading_epsilon_derives_per_trial_timescales(self):
+        """Verify epsilon sampling derives positive timescales per trial."""
+        base = make_scenario(
+            PlanarWave(300.0, 1800.0),
+            GaussianEnvelope(350.0, 600.0, speed_ratio=0.9),
+        )
+        scenario = simulate.sample_parameters(
+            base,
+            20,
+            1,
+            {
+                "0.wavelength_km": [150, 400],
+                "0.period_s": [900, 2700],
+                "0.spreading_epsilon": [0.1, 0.3],
+            },
+        )
+        source = scenario.sources[0]
+        envelope = source.envelope
+        assert envelope is not None
+        epsilon = envelope.sigma_u_km / (
+            envelope.speed_ratio
+            * source.wave.wavelength_km
+            / source.wave.period_s
+            * envelope.spreading_time_s
+        )
+        assert np.all(epsilon.values >= 0.1)
+        assert np.all(epsilon.values <= 0.3)
+
 
 class TestBuildGridDataset:
     """build_grid_dataset produces the canonical detector product."""
@@ -598,6 +741,30 @@ class TestBuildGridDataset:
     def test_density_is_constant_placeholder(self, dataset):
         """Verify density is the documented constant 20."""
         np.testing.assert_array_equal(dataset.density.values, 20)
+
+    def test_random_field_truth_is_attached(self):
+        """Verify random-field settings are retained in dataset truth coordinates."""
+        scenario = make_scenario(
+            envelope=RandomFieldEnvelope(
+                300.0, 1800.0, coverage=0.4, motion="propagating", seed=9
+            )
+        )
+        samples = GridSampler(
+            "2025-01-01T00:00:00",
+            "2025-01-01T00:01:00",
+            60.0,
+            (-50, 50),
+            (-50, 50),
+            50.0,
+        ).sample(REF)
+        field = AnalyticalTECForwardModel(scenario, np.arange(1)).measure(samples)
+        data = simulate.build_grid_dataset(samples, field, scenario)
+        assert data.envelope_type.item() == "RandomFieldEnvelope"
+        assert data.correlation_length_km.item() == 300.0
+        assert data.correlation_time_s.item() == 1800.0
+        assert data.coverage.item() == 0.4
+        assert data.random_field_motion.item() == "propagating"
+        assert data.random_field_seed.item() == 9
 
     def test_smoothing_optional_default_off(self, dataset):
         """Verify smoothing is disabled by default and applied on request."""

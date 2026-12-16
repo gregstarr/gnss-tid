@@ -1,0 +1,19 @@
+# @package _global_
+defaults:
+  - default
+  - _self_
+
+n_trials: 2
+batch_size: 2
+seed: 42
+save: false
+noise:
+  std_tecu: null
+
+scenario:
+  sources:
+    - wave:
+        type: planar
+        wavelength_km: 300
+        period_min: 30
+        direction_deg: 30

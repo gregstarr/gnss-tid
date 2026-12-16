@@ -7,6 +7,88 @@ ionospheric-piercing-point (IPP) heights, runs rolling-window FFTs to focus on
 the height that maximises spectral power, and fits a circular-wavefront source
 (centre, wavelength, phase) across all time slices.
 
+## Synthetic experiments
+
+The [default experiment](apps/conf/exp_config.yaml) reconstructs images from
+irregular observations of a moving wave packet. Inspect all effective settings
+without starting Dask, then try two trials with three epochs each.
+
+```sh
+uv run python apps/synthetic_exp.py --cfg job --resolve
+uv run python apps/synthetic_exp.py n_trials=2 sampler.end_time=2025-01-01T00:02:00
+```
+
+The default run writes ten trials to `results/<run>/images.zarr`. Add
+`estimate=true` to also write detector output to `results.zarr`.
+
+Each `random_spatial` trial samples a new evolving density field and point
+locations. Each `orbit_gnss` trial generates a new network, except for explicitly
+supplied receiver or satellite coordinates. Grid and recorded GNSS runs use
+the input coordinates. The experiment `seed` controls wave parameters, noise
+and simulated geometry. Each global trial number selects a separate NumPy
+SeedSequence child for its geometry. The resulting `geometry_seed(trial)`
+coordinate in `images.zarr` replaces the old run-wide attribute. Changing
+batch sizes or Dask chunks preserves the draws. Simulated diagnostic filenames
+include `_trial_<number>`.
+
+| Setting | Effect |
+| --- | --- |
+| `scenario.sources` | Each source adds a wave. Use a scalar for a fixed parameter, a two-value range for a sampled parameter, or an empty source list for a noise control. |
+| `sampler` | Sets the observation distribution and schedule. The wave reference time defaults to the first epoch. |
+| `image.image_maker.neighbors` | Points used in each local RBF interpolation. Affects both runtime and reconstruction quality. |
+| `image.image_maker.neighbor_radius` | Radius in km for counting observations in the density map. |
+| `generation_batch_size` | Trials prepared together for each image write. Lower this to reduce peak memory. |
+| `batch_size` | Trials estimated together. Generation follows this value unless separately overridden. |
+
+[Common settings](apps/conf/experiment/default.yaml) include the schedule,
+noise, estimator and output defaults. Use `--config-name exp_grid` for direct
+grid sampling or `exp_grid_multi_source` for two sources. The three smaller
+presets (`exp_grid_smoke`, `exp_orbit_smoke`, `exp_real_gnss_smoke`) inherit
+[a fixed wave](apps/conf/experiment/smoke.yaml). The recorded GNSS preset
+requires `sampler.files`. The multi-source and smoke presets discard successful
+run products unless you pass `save=true`.
+
+### Reconstruction and reproducibility
+
+The random-spatial preset uses **20 RBF neighbors**. For comparisons with
+earlier 50-neighbor runs, pass `image.image_maker.neighbors=50`. New image
+stores record `image_maker` and, where configured, `image_neighbors`. The
+neighbor setting changes the interpolation, while the independently seeded
+observations, wave parameters and noise stay the same.
+
+The choice was checked on 12 paired trials using seed 1234. Each pair used
+the same simulated observations from the full 3,000 km square and the same
+noise. Reconstruction used the central 49 × 49 grid at 20 km spacing for
+49 one-minute epochs. The timing covers interpolation and high-pass filtering.
+It excludes geometry, density, storage and estimation.
+
+| Neighbors | Seconds per trial | Wavelength error (km) | Period error (min) | Speed error (m/s) |
+| --- | ---: | ---: | ---: | ---: |
+| 50 | 10.54 | 9.19 | 1.54 | 10.69 |
+| 20 | 5.55 | 9.35 | 1.54 | 10.82 |
+
+Errors are the mean of each trial's median absolute error over finite estimates
+in the nine spatial patches and 40 interior epochs. About 87% of period
+estimates were finite in both cases. Recheck the trade-off for other sampling
+densities, image extents or wave populations.
+
+The Gaussian envelope accepts either `spreading_time_s` or a positive
+`spreading_epsilon`. A fixed epsilon now derives the spreading time using
+each trial's wave speed, packet speed ratio and longitudinal width. Earlier
+versions silently ignored fixed epsilon values. Omit both to disable spreading.
+
+### Simulation code
+
+Public imports remain available from [gnss_tid.simulate](src/gnss_tid/simulate/__init__.py).
+The [physics](src/gnss_tid/simulate/physics.py) module defines waves and envelopes.
+[Sampling](src/gnss_tid/simulate/sampling.py) and [GNSS](src/gnss_tid/simulate/gnss.py)
+produce coordinates, and [geometry](src/gnss_tid/simulate/geometry.py) prepares
+them for the [forward model](src/gnss_tid/simulate/forward.py).
+[Noise](src/gnss_tid/simulate/noise.py) indexes random draws by trial and sample
+position. [Datasets](src/gnss_tid/simulate/datasets.py) builds images and attaches
+generating parameters. The legacy SNR-based grid functions in
+[synthetic.py](src/gnss_tid/synthetic.py) reuse the same wave equations.
+
 ## Library usage
 
 ### `Local2D` projection

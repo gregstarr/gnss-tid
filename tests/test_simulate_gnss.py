@@ -12,6 +12,7 @@ from gnss_tid.simulate import (
     RealGNSSSampler,
     Scenario,
     Source,
+    add_noise,
     apply_gap_mask,
     assign_master_slots,
     build_gnss_dataset,
@@ -311,6 +312,10 @@ class TestGNSSImageBuilder:
     class FakeMaker:
         """Deterministic image maker returning mean-valued frames."""
 
+        shape = (3, 4)
+        xp = np.arange(4, dtype=float)
+        yp = np.arange(3, dtype=float)
+
         def __call__(self, x, y, tec):
             """Return image and density on a fixed grid.
 
@@ -353,6 +358,16 @@ class TestGNSSImageBuilder:
         assert ds.image.dtype == np.float32
         np.testing.assert_allclose(ds.lam.values, 300.0)
 
+    def test_add_noise_preserves_observation_layout(self, gnss_setup):
+        """Verify GNSS measurement noise supports a trial-by-observation field."""
+        _samples, field, _scenario = gnss_setup
+
+        noisy = add_noise(field, 0.02, 7)
+
+        assert noisy.dims == ("trial", "obs")
+        xr.testing.assert_identical(noisy.coords.to_dataset(), field.coords.to_dataset())
+        assert not np.allclose(noisy.values, field.values)
+
     def test_density_matches_available_measurements(self, gnss_setup):
         """Verify density equals the available simulated measurement count."""
         samples, field, scenario = gnss_setup
@@ -369,8 +384,6 @@ class TestGNSSImageBuilder:
         """Verify the image maker receives effective hp_freq=None values."""
         samples, field, scenario = gnss_setup
 
-        calls = []
-
         class RecordingMaker(TestGNSSImageBuilder.FakeMaker):
             """Records constructor settings and call arguments."""
 
@@ -386,12 +399,12 @@ class TestGNSSImageBuilder:
                 Returns:
                     Dataset with image and density.
                 """
-                calls.append((x.copy(), y.copy(), tec.copy()))
+                assert self.hp_freq is None
+                assert len(x) == len(y) == len(tec) > 0
                 return TestGNSSImageBuilder.FakeMaker()(x, y, tec)
 
-        build_gnss_dataset(samples, field, scenario, RecordingMaker())
-        assert calls
-        assert all(len(tec) > 0 for _, _, tec in calls)
+        result = build_gnss_dataset(samples, field, scenario, RecordingMaker()).compute()
+        assert result.image.notnull().all()
 
     def test_all_missing_raises(self, proj):
         """Verify all-missing geometry raises before image generation."""
@@ -414,7 +427,7 @@ class TestGNSSImageBuilder:
     def test_unexpected_interpolation_failure_propagates(self, gnss_setup):
         """Verify interpolation exceptions stop the run, not empty windows."""
 
-        class ExplodingMaker:
+        class ExplodingMaker(TestGNSSImageBuilder.FakeMaker):
             """Image maker that raises on use."""
 
             def __call__(self, x, y, tec):
@@ -430,7 +443,7 @@ class TestGNSSImageBuilder:
 
         samples, field, scenario = gnss_setup
         with pytest.raises(RuntimeError, match="interpolation exploded"):
-            build_gnss_dataset(samples, field, scenario, ExplodingMaker())
+            build_gnss_dataset(samples, field, scenario, ExplodingMaker()).compute()
 
 
 class TestGapMask:

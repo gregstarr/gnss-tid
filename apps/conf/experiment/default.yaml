@@ -1,0 +1,38 @@
+# @package _global_
+# Common settings for apps/synthetic_exp.py. Presets override these values.
+seed: 1234
+batch_size: 1  # Estimation batches. Generation follows this unless overridden.
+generation_batch_size: ${batch_size}
+chunks: {}
+output_dtype: float32
+save: true
+
+sampler:
+  start_time: "2025-01-01T00:00:00"
+  end_time: "2025-01-01T02:00:00"
+  cadence_s: 60
+reference_time: ${sampler.start_time}
+
+noise:
+  std_tecu: 0.02
+
+# Used only when estimate=true.
+estimate: true
+nfft: 128
+block_size: 32
+step_size: 8
+norm: patch
+smooth_win: 9
+q_threshold: 0.95
+density_threshold: 5
+
+output:
+  root: ./results
+  experiment_id: null
+
+hydra:
+  job_logging:
+    formatters:
+      simple:
+        datefmt: '%Y-%m-%d %H:%M:%S'
+        fmt: "[%(asctime)s][%(name)s][%(levelname)s] %(message)s"

@@ -382,3 +382,27 @@ def test_generate_height_stack_failed_retrievals(cube_inputs, all_failed):
         assert result.sel(height=350).image.isnull().all()
         assert result.sel(height=350).density.isnull().all()
         assert (result.sel(height=250).image == 250).all()
+
+
+@pytest.mark.parametrize("shape", [(5, 8), (7, 7), (16, 21)])
+def test_density_matches_rolling_mean(shape):
+    """Check the density grid against a rolling reference.
+
+    Args:
+        shape: Height and width of a test grid, including sub-window sizes.
+
+    Returns:
+        None. Asserts identical counts, edges and coordinates.
+    """
+    maker = image.ScipyRbfImageMaker(hres=1.0)
+    maker.initialize_from_cartesian_bounds((0, shape[1] - 1), (0, shape[0] - 1))
+    points = np.random.default_rng(7).uniform(0, 15, size=(64, 2))
+    dist = np.linalg.norm(maker.points[:, None, :] - points, axis=-1)
+    counts = xarray.DataArray(
+        (dist < 4).sum(axis=1).reshape(shape),
+        coords={"y": maker.yp, "x": maker.xp},
+        dims=("y", "x"),
+    )
+    expected = counts.rolling(x=7, y=7, center=True).mean()
+    actual = maker.get_data_density(*points.T, threshold=4)
+    xarray.testing.assert_identical(actual, expected)
