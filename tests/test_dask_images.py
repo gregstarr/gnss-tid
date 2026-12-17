@@ -411,6 +411,35 @@ def test_gap_mask_lazy_union_label_alignment_and_attributes():
     np.testing.assert_array_equal(result.phase_velocity.isnull(), expected)
 
 
+def test_gap_mask_handles_nan_borders_and_raw_counts():
+    """Use a tiny grid to verify zero support, NaN borders and nonfinite frames.
+
+    Takes no inputs and returns None. Checks how raw counts retain a valid
+    frame even when the smoothing window is larger than the entire grid.
+    """
+    coords = {"trial": [0], "time": np.arange(5), "y": [0], "x": [0, 1]}
+    dims = ("trial", "time", "y", "x")
+    density = np.full((1, 5, 1, 2), np.nan)
+    density[0, :, 0, 0] = [0, 1, 1, 1, 1]
+    image = np.zeros_like(density)
+    image[:, -1] = np.inf
+    data = xr.Dataset({"density": (dims, density), "image": (dims, image)}, coords=coords)
+    params = xr.Dataset(
+        {"period": (("trial", "time"), np.ones((1, 5)))},
+        coords={"trial": [0], "time": coords["time"]},
+    )
+    masked = apply_gap_mask(params, data, smooth_win=1)
+    np.testing.assert_array_equal(
+        masked.period.isnull(), [[True, True, False, False, True]]
+    )
+    data["measurement_count"] = xr.ones_like(data.density)
+    data["density"] = xr.full_like(data.density, np.nan)
+    masked = apply_gap_mask(params, data, smooth_win=1)
+    np.testing.assert_array_equal(
+        masked.period.isnull(), [[False, False, False, False, True]]
+    )
+
+
 @pytest.mark.parametrize("bad_dimension", ["trial", "time"])
 def test_gap_mask_rejects_missing_labels(bad_dimension):
     """Reject estimator labels absent from images, for the supplied bad dimension."""

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import dataclasses
 from dataclasses import dataclass
+from functools import partial
 from typing import Protocol, runtime_checkable
 
 import dask.array as da
@@ -67,7 +68,7 @@ class PlanarWave:
         object.__setattr__(
             self, "direction_rad", _validate_finite(self.direction_rad, "direction_rad")
         )
-        _validate_wave_center(self)
+        _validate_wave_origin(self)
 
     def uv(self, x, y):
         """Return propagation and transverse coordinates for planar geometry.
@@ -130,7 +131,7 @@ class CircularWave:
         """
         for name in ("wavelength_km", "period_s"):
             object.__setattr__(self, name, _validate_positive(getattr(self, name), name))
-        _validate_wave_center(self)
+        _validate_wave_origin(self)
 
     def uv(self, x, y):
         """Return radial and (zero) transverse coordinates.
@@ -707,17 +708,19 @@ def select_scenario_trials(scenario: Scenario, trials, trial_chunk: int = 1) -> 
     )
 
 
-def _validate_wave_center(wave) -> None:
-    """Retain checked wave centers without reading lazy payloads.
+def _validate_wave_origin(wave) -> None:
+    """Check the wave center and initial phase without reading lazy payloads.
 
     Args:
-        wave: Planar or circular wave whose center contains two coordinates.
+        wave: Planar or circular wave with a two-coordinate center and phase
+            in radians, either scalar or indexed by labeled trial.
 
     Returns:
         None. Numeric fields are replaced in place on the frozen dataclass.
     """
     if len(wave.center_km) != 2:
         raise ValueError("center_km must be two finite values")
+    object.__setattr__(wave, "phase_rad", _validate_finite(wave.phase_rad, "phase_rad"))
     object.__setattr__(
         wave,
         "center_km",
@@ -877,9 +880,23 @@ def _smooth_random_field(
 
     Returns:
         Zero-mean, approximately unit-variance field with the broadcast shape
-        of the supplied coordinates and scales. NumPy and Dask inputs retain
-        their respective eager or lazy behavior.
+        of the supplied coordinates and scales. DataArrays retain shared obs
+        or independent x/y/time dimensions and optional trial labels. NumPy
+        and Dask inputs retain their respective eager or lazy behavior.
     """
+    args = (x, y, t_seconds, correlation_length_km, correlation_time_s)
+    if any(isinstance(arg, xr.DataArray) for arg in args):
+        return xr.apply_ufunc(
+            _smooth_random_field,
+            *args,
+            kwargs={"seed": seed, "stream": stream},
+            dask="allowed",
+        )
+    if any(isinstance(arg, da.Array) for arg in args):
+        # Keep the 96-feature sum inside each numerical block. A graph of
+        # individual Fourier terms creates hundreds of tasks per output block.
+        kernel = partial(_smooth_random_field, seed=seed, stream=stream)
+        return da.core.elemwise(kernel, *args, dtype=np.float64)
     rng = np.random.default_rng(np.random.SeedSequence([seed, stream]))
     n_features = 96
     spatial_frequency = rng.normal(size=(n_features, 2))

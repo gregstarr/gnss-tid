@@ -40,7 +40,7 @@ def test_truth_replays_mixed_sources_after_append(tmp_path):
             sim.Source(sim.CircularWave(350, 1800), None, 0.25),
             sim.Source(
                 sim.PlanarWave(2 * widths, 900, 1.3, center_km=(1, -2)),
-                sim.RandomFieldEnvelope(100, 240, 0.25, "propagating", seed=21),
+                sim.RandomFieldEnvelope(100, 240, 0.25, "propagating", seed=2**63 + 21),
                 0.15,
             ),
         ),
@@ -52,6 +52,7 @@ def test_truth_replays_mixed_sources_after_append(tmp_path):
     for i in range(2):
         write_batch(images.isel(trial=[i]), path, first=i == 0)
     with xr.open_zarr(path) as saved:
+        assert saved.random_field_seed[0, 2].compute().item() == 2**63 + 21
         assert saved.lam.dims == saved.tau.dims == saved.dir.dims == ("trial", "source")
         np.testing.assert_allclose(saved.lam, saved.wavelength_km)
         np.testing.assert_allclose(saved.tau, saved.period_s / 60)

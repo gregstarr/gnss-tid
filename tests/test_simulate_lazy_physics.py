@@ -111,6 +111,8 @@ def test_raw_backend_detects_every_lazy_input(lazy_axis):
         (lambda p: simulate.PlanarWave(p, 100.0), "wavelength_km"),
         (lambda p: simulate.CircularWave(100.0, p), "period_s"),
         (lambda p: simulate.PlanarWave(100.0, 100.0, direction_rad=p), "direction_rad"),
+        (lambda p: simulate.PlanarWave(100.0, 100.0, phase_rad=p), "phase_rad"),
+        (lambda p: simulate.CircularWave(100.0, 100.0, phase_rad=p), "phase_rad"),
         (lambda p: simulate.CircularWave(100.0, 100.0, center_km=(p, 0.0)), "center_km"),
         (lambda p: simulate.GaussianEnvelope(p), "sigma_u_km"),
         (lambda p: simulate.GaussianEnvelope(100.0, sigma_v_km=p), "sigma_v_km"),
@@ -314,6 +316,57 @@ def test_random_field_compact_parameters_evaluate_by_trial():
         )
         expected.append(reference.evaluate(np.array([0.0, 10.0]), 0.0, 20.0))
     np.testing.assert_allclose(result, expected, rtol=1e-12, atol=1e-12)
+
+
+def test_random_envelope_keeps_feature_sum_inside_each_chunk():
+    """Check graph size and seeded values under spatial and temporal chunking.
+
+    Returns:
+        None. Compares the computed DataArray with a direct NumPy evaluation.
+    """
+    env = simulate.RandomFieldEnvelope(100, 500, motion="propagating", seed=7)
+    x = np.arange(12.0)
+    y = np.arange(6.0)
+    t = np.arange(5.0) * 60
+    result = env.amplitude(
+        xr.DataArray(x, dims="x").chunk(x=4),
+        xr.DataArray(y, dims="y").chunk(y=3),
+        xr.DataArray(t, dims="time").chunk(time=2),
+        phase_speed=0.2,
+    ).transpose("time", "y", "x")
+    assert result.data.numblocks == (3, 2, 3)
+    assert len(result.data.dask) < 40 * result.data.npartitions
+    expected = env.amplitude(x, y[:, None], t[:, None, None], phase_speed=0.2)
+    np.testing.assert_allclose(result.compute(), expected, rtol=1e-12, atol=1e-12)
+
+
+@pytest.mark.parametrize("wave_type", [simulate.PlanarWave, simulate.CircularWave])
+def test_trial_centers_and_phase_survive_reordering(wave_type):
+    """Exercise both center components and phase in the forward model and truth.
+
+    Args:
+        wave_type: Planar or circular carrier constructor.
+
+    Returns:
+        None. Checks that the two selected trials peak at their respective centers
+        with the correct initial phase, skipping an invalid unrequested trial.
+    """
+    wave = wave_type(
+        200,
+        600,
+        center_km=(parameter([0.0, np.nan, 30.0]), parameter([0.0, np.nan, 40.0])),
+        phase_rad=parameter([np.pi, np.nan, 0.0]),
+    )
+    scene = simulate.Scenario((simulate.Source(wave, None, 1.0),), REF)
+    samples = simulate.GridSampler(REF, REF, 60, (0, 30), (0, 40), 10).sample(REF)
+    field = simulate.AnalyticalTECForwardModel(scene, [17, 9]).measure(samples)
+    images = simulate.build_grid_dataset(samples, field, scene).compute()
+    np.testing.assert_array_equal(images.center_x_km[:, 0], [30, 0])
+    np.testing.assert_array_equal(images.center_y_km[:, 0], [40, 0])
+    np.testing.assert_allclose(images.phase_rad[:, 0], [0, np.pi])
+    assert images.image.sel(trial=17, x=30, y=40).item() == 1
+    assert images.image.sel(trial=9, x=0, y=0).item() == -1
+    np.testing.assert_allclose(simulate.grid_truth(images).clean_dtec, images.image)
 
 
 def test_truth_is_lazy_and_selects_global_labels_with_aliases():

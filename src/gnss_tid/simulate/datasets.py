@@ -107,7 +107,9 @@ def _attach_truth(data: xr.Dataset, scenario: Scenario) -> xr.Dataset:
         Dataset with per-source truth coordinates on ``(trial, source)``:
         wave type, wavelength (km), period (seconds), phase (rad),
         direction (rad, planar), center (km), amplitude (TECU), envelope
-        parameters, and random-field correlation scales. Aliases lam (km),
+        parameters, and random-field correlation scales. The unsigned
+        random_field_seed is meaningful only for RandomFieldEnvelope sources.
+        Aliases lam (km),
         tau (minutes) and dir (rad, NaN for circular waves) keep the source
         axis for multiple sources and use only trial for a single source. Numerical
         payloads remain lazy and are selected by global trial labels; only
@@ -193,13 +195,17 @@ def _attach_truth(data: xr.Dataset, scenario: Scenario) -> xr.Dataset:
             )
             fields.setdefault("coverage", []).append(to_trial_indexed(env.coverage))
             fields.setdefault("random_field_motion", []).append(env.motion)
-            fields.setdefault("random_field_seed", []).append([env.seed] * len(trials))
         else:
             fields.setdefault("correlation_length_km", []).append([np.nan] * len(trials))
             fields.setdefault("correlation_time_s", []).append([np.nan] * len(trials))
             fields.setdefault("coverage", []).append([np.nan] * len(trials))
             fields.setdefault("random_field_motion", []).append("None")
-            fields.setdefault("random_field_seed", []).append([np.nan] * len(trials))
+        # A NaN sentinel promotes mixed scenarios to float and rounds seeds
+        # above 2**53. Envelope type already identifies absent seeds.
+        seed = env.seed if isinstance(env, RandomFieldEnvelope) else 0
+        fields.setdefault("random_field_seed", []).append(
+            np.full(len(trials), seed, dtype=np.uint64)
+        )
         fields.setdefault("amplitude_tecu", []).append(
             to_trial_indexed(source.amplitude_tecu)
         )
@@ -604,7 +610,8 @@ def apply_gap_mask(
     Args:
         params: Estimator output with dims ``(trial, time, py, px)`` and unique
             trial/time indexes; reordered or subset image labels are supported.
-        data: Image dataset with ``image`` and ``density(trial, time, y, x)``
+        data: Image dataset with ``image``, ``density`` and optional
+            ``measurement_count`` on (trial, time, y, x)
             and unique trial/time indexes. Auxiliary truth coords are discarded
             from the mask. Payloads may be Dask-backed; none execute here.
         smooth_win: Odd rolling-window length used by the estimator's
@@ -629,13 +636,13 @@ def apply_gap_mask(
         raise ValueError("smooth_win must be a positive odd integer")
     if "density" not in data:
         return params
-    density = data["density"]
+    density = data.get("measurement_count", data["density"])
     # a wholly missing frame has zero density everywhere (no available
     # simulated measurements); sparse images legitimately contain zero
     # pixels at poorly supported grid points, so "any pixel is zero" must
     # not classify a frame as missing
-    missing = (density <= 0).all(dim=("y", "x"))
-    missing = missing | data["image"].isnull().all(dim=("y", "x"))
+    missing = ~(density > 0).any(dim=("y", "x"))
+    missing = missing | ~np.isfinite(data["image"]).any(dim=("y", "x"))
     # Discard auxiliary truth coordinates before alignment with estimator labels.
     missing = xr.DataArray(
         missing.data,

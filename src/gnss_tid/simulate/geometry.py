@@ -328,7 +328,8 @@ def master_epochs(
         start_time: Requested start timestamp (UTC, timezone-naive); both
             endpoints are included.
         end_time: Requested end timestamp; must be aligned to the cadence.
-        cadence_s: Positive finite raw sampling cadence in seconds.
+        cadence_s: Positive finite raw sampling cadence in seconds, rounded
+            to the nearest nanosecond.
 
     Returns:
         1-D array of ``np.datetime64`` epochs from ``start_time`` to
@@ -339,17 +340,18 @@ def master_epochs(
             is not cadence-aligned.
     """
     _validate_positive(cadence_s, "cadence_s")
-    start = np.datetime64(pd.Timestamp(start_time).to_pydatetime())
-    end = np.datetime64(pd.Timestamp(end_time).to_pydatetime())
-    span = (end - start) / np.timedelta64(1, "s")
-    if span < 0 or not np.isclose(span % cadence_s, 0):
+    # Integer ticks avoid both rejecting aligned decimal cadences (1 % 0.1)
+    # and losing the last slot through truncation (int(0.3 / 0.1)).
+    start = pd.Timestamp(start_time).as_unit("ns").to_datetime64()
+    end = pd.Timestamp(end_time).as_unit("ns").to_datetime64()
+    span_ns = int((end - start).astype(np.int64))
+    step_ns = round(float(cadence_s) * 1e9)
+    if step_ns == 0 or span_ns < 0 or span_ns % step_ns:
         raise ValueError(
             "end_time must be aligned to cadence_s from start_time; got a "
-            f"span of {span} s with cadence {cadence_s} s"
+            f"span of {span_ns / 1e9} s with cadence {cadence_s} s"
         )
-    return start + np.arange(int(span / cadence_s) + 1) * np.timedelta64(
-        round(cadence_s * 1e6), "us"
-    )
+    return start + np.arange(span_ns // step_ns + 1) * np.timedelta64(step_ns, "ns")
 
 
 def _eager_geometry(chunked: ChunkedGNSSSamples) -> GNSSSamples:

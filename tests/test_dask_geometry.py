@@ -479,3 +479,32 @@ def test_ordered_point_partitions_match_sorted_reference():
     finally:
         direct.release()
         reference.release()
+
+
+def test_decimal_grid_bounds_and_schedule():
+    """Exercise fractional raw slots and grid steps that do not divide the extent.
+
+    Returns:
+        None. Checks the inclusive schedule and positions strictly within bounds.
+    """
+    start = np.datetime64("2025-01-01T00:00:00.000000001")
+    end = start + np.timedelta64(300, "ms")
+    grid = GridSampler(start, end, 0.1, (0, 0.3), (0, 0.25), 0.1).sample(start)
+    np.testing.assert_allclose(grid.x, [0, 0.1, 0.2, 0.3])
+    np.testing.assert_allclose(grid.y, [0, 0.1, 0.2])
+    np.testing.assert_allclose(grid.t_seconds, [0, 0.1, 0.2, 0.3])
+    np.testing.assert_array_equal(
+        grid.time, start + np.arange(4) * np.timedelta64(100, "ms")
+    )
+
+
+def test_incomplete_orbit_schedules_are_rejected():
+    """Guard against silently replacing an incomplete schedule with one frame.
+
+    Returns:
+        None. Verifies that orbit samplers require both endpoints or neither.
+    """
+    with pytest.raises(ValueError, match="start_time and end_time"):
+        OrbitGNSSSampler(start_time=REF)
+    with pytest.raises(ValueError, match="start_time and end_time"):
+        OrbitGNSSSampler(end_time=REF)

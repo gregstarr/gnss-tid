@@ -182,8 +182,8 @@ class RealGNSSSampler:
         self.proj = proj
         self.true_height_km = float(true_height_km)
         self.el_min = float(el_min)
-        self.start_time = np.datetime64(pd.Timestamp(start_time).to_pydatetime())
-        self.end_time = np.datetime64(pd.Timestamp(end_time).to_pydatetime())
+        self.start_time = pd.Timestamp(start_time).to_datetime64()
+        self.end_time = pd.Timestamp(end_time).to_datetime64()
         self.cadence_s = float(cadence_s)
         self.availability = str(availability)
         self.tec_column = tec_column
@@ -623,6 +623,9 @@ class OrbitGNSSSampler:
             end_time: Requested schedule end, cadence-aligned.
             cadence_s: Positive raw sampling cadence in seconds.
         """
+        _validate_positive(cadence_s, "cadence_s")
+        if (start_time is None) != (end_time is None):
+            raise ValueError("start_time and end_time must be supplied together")
         self.n_rx = int(n_rx)
         self.n_sat = int(n_sat)
         self.lat_range = tuple(lat_range)
@@ -726,7 +729,7 @@ class OrbitGNSSSampler:
         rx = build_rx_metadata_from_ecef(receivers)
         epochs = (
             np.array([reference_time])
-            if self.start_time is None or self.end_time is None
+            if self.start_time is None
             else master_epochs(self.start_time, self.end_time, self.cadence_s)
         )
         meta = _orbit_geometry_meta(rx)

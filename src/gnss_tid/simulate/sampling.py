@@ -28,6 +28,26 @@ from .physics import (
 )
 
 
+def _grid_axis(limits, spacing: float) -> np.ndarray:
+    """Build a regular grid within inclusive Cartesian bounds.
+
+    Args:
+        limits: Finite (minimum, maximum) in km. Equal endpoints select one pixel.
+        spacing: Positive step in km.
+
+    Returns:
+        Increasing positions from the minimum, including the maximum only
+        when it is aligned to the requested spacing.
+    """
+    bounds = np.asarray(limits, dtype=float)
+    if bounds.shape != (2,) or not np.isfinite(bounds).all() or bounds[0] > bounds[1]:
+        raise ValueError("grid limits must be two finite nondecreasing values")
+    steps = (bounds[1] - bounds[0]) / spacing
+    if np.isclose(steps, round(steps), rtol=1e-14, atol=0):
+        return np.linspace(*bounds, round(steps) + 1)
+    return bounds[0] + spacing * np.arange(int(steps) + 1)
+
+
 class GridSampler:
     """Regular ``(time, y, x)`` grid sampler (primary fast path).
 
@@ -65,20 +85,14 @@ class GridSampler:
             ValueError: If the cadence or resolution is not positive/finite
                 or the end time is not cadence-aligned.
         """
-        _validate_positive(cadence_s, "cadence_s")
         _validate_positive(hres, "hres")
-        self.start_time = np.datetime64(pd.Timestamp(start_time).to_pydatetime())
-        self.end_time = np.datetime64(pd.Timestamp(end_time).to_pydatetime())
+        self._epochs = master_epochs(start_time, end_time, cadence_s)
+        self.start_time = self._epochs[0]
+        self.end_time = self._epochs[-1]
         self.cadence_s = float(cadence_s)
         self.xlim = tuple(xlim)
         self.ylim = tuple(ylim)
         self.hres = float(hres)
-        span = (self.end_time - self.start_time) / np.timedelta64(1, "s")
-        if span < 0 or not np.isclose(span % self.cadence_s, 0):
-            raise ValueError(
-                "end_time must be aligned to cadence_s from start_time; got a "
-                f"span of {span} s with cadence {self.cadence_s} s"
-            )
 
     def sample(self, reference_time: np.datetime64) -> GridSamples:
         """Build the labeled grid coordinate arrays.
@@ -94,14 +108,10 @@ class GridSampler:
             datetime timestamps). Dask-backed for broadcasting.
         """
         reference_time = np.datetime64(reference_time)
-        time = pd.date_range(
-            pd.Timestamp(self.start_time),
-            pd.Timestamp(self.end_time),
-            freq=pd.Timedelta(seconds=self.cadence_s),
-        )
-        t_seconds = (time - pd.Timestamp(reference_time)).total_seconds().values
-        x = np.arange(self.xlim[0], self.xlim[1] + self.hres, self.hres)
-        y = np.arange(self.ylim[0], self.ylim[1] + self.hres, self.hres)
+        time = self._epochs
+        t_seconds = (time - reference_time) / np.timedelta64(1, "s")
+        x = _grid_axis(self.xlim, self.hres)
+        y = _grid_axis(self.ylim, self.hres)
         return GridSamples(
             x=xr.DataArray(da.from_array(x, chunks=-1), coords=[("x", x)]),
             y=xr.DataArray(da.from_array(y, chunks=-1), coords=[("y", y)]),
