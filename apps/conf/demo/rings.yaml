@@ -1,0 +1,24 @@
+# @package _global_
+# A radially spreading annulus from an off-centre source.
+output:
+  experiment_id: rings
+sampler:
+  type: grid
+  xlim: [-750, 750]
+  ylim: [-750, 750]
+  hres: 15
+scenario:
+  sources:
+    - wave:
+        type: circular
+        center_x_km: -125
+        center_y_km: 80
+        wavelength_km: [165, 210]
+        period_min: 16
+        amplitude_tecu: 0.2
+      envelope:
+        type: gaussian
+        sigma_u_km: 90
+        center_u_km: 110
+        speed_ratio: 0.9
+        spreading_time_s: 1600

@@ -9,6 +9,40 @@ the height that maximises spectral power, and fits a circular-wavefront source
 
 ## Synthetic experiments
 
+### Five small examples and an interactive viewer
+
+Run all five examples or choose a single case. Each case generates two
+trials with 21 frames, two minutes apart. The suite uses simulated data only.
+
+```sh
+uv run python apps/synthetic_exp.py -m --config-name exp_demo output.root=./results/demo
+uv run python apps/synthetic_exp.py --config-name exp_demo demo=rings
+```
+
+| Case | What to look for |
+| --- | --- |
+| `packet` | A clean Gaussian wave packet moves and broadens in both directions. |
+| `irregular` | The same packet and trial parameters, with clustered samples, noise and RBF interpolation. Compare against `packet` at the same trial and time. |
+| `rings` | An off-center circular wave expands inside a spreading annulus. |
+| `crossing` | Two planar waves overlap. Source 0 carries a moving random envelope. |
+| `orbit` | A fixed wave is reconstructed on two moving receiver–satellite sampling geometries. |
+
+Each run saves `debug.png` beside `images.zarr`. The first, middle and
+last frames of trial 0 share a color scale. Set `debug_plot=false` to skip it.
+The suite keeps the resolved Hydra run settings and logs under
+`<output.root>/hydra/`.
+
+Open [synthetic_dashboard.ipynb](synthetic_dashboard.ipynb) in a Jupyter
+client with widget support, choose the project's `.venv` kernel and **Run All**.
+Choose a run, trial and source, then play or step through frames. Set `DATA`
+to a suite directory, a single run directory or an `images.zarr` path to
+narrow the selection. Keep the adjacent `images.zarr_status.zarr` when
+copying data. The maps show saved dTEC, analytical truth, the difference,
+the selected source, its envelope and sample coverage. The readout tracks
+the selected source's parameters and evolving packet width and position.
+
+### Generation and estimation
+
 The [generator](apps/synthetic_exp.py) writes images, measurement coverage
 and the parameters of every wave to `results/<run>/images.zarr`. The
 [estimator](apps/estimate_synthetic.py) reads these images independently.

@@ -5,6 +5,7 @@ generation_batch_size: 1
 chunks: {}
 output_dtype: float32
 save: true
+debug_plot: true  # first trial, up to three frames in debug.png
 
 sampler:
   start_time: "2025-01-01T00:00:00"

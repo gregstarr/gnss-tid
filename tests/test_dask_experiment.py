@@ -191,6 +191,56 @@ def test_generation_batch_and_compute_chunks_preserve_output(config, tmp_path):
         xr.testing.assert_equal(a, b)
 
 
+def test_preview_and_trial_origins(config, tmp_path):
+    """Check the saved debug image and source replay after a batch boundary.
+
+    Args:
+        config: Small synthetic generation configuration.
+        tmp_path: Empty destination for the generated store and preview.
+
+    Returns:
+        None. Verifies PNG contents and truth at every trial and time.
+    """
+    from matplotlib.image import imread
+
+    config.debug_plot = True
+    config.n_trials = 3
+    config.noise.std_tecu = None
+    config.scenario.sources[0].wave.update(
+        center_x_km=[-5, 5], center_y_km=[2, 4], phase_rad=[0, 1]
+    )
+    path = tmp_path / "images.zarr"
+    app.run_generation(config, path, None)
+    pixels = imread(tmp_path / "debug.png")
+    assert pixels.shape[1] > pixels.shape[0] and np.ptp(pixels[:, :, :3]) > 0.5
+    with xr.open_zarr(path) as images:
+        for name in ("center_x_km", "center_y_km", "phase_rad"):
+            assert np.unique(images[name]).size == 3
+        np.testing.assert_allclose(
+            images.image, sim.grid_truth(images).clean_dtec, atol=1e-7
+        )
+
+
+@pytest.mark.parametrize(
+    "key,value",
+    [("n_trials", 1.5), ("generation_batch_size", True), ("output_dtype", "int16")],
+)
+def test_no_lossy_execution_settings(config, key, value):
+    """Reject configurations that would silently discard trials or sub-TECU data.
+
+    Args:
+        config: Small valid generation configuration.
+        key: Execution option to change.
+        value: Invalid value for that option.
+
+    Returns:
+        None. Checks that preflight names the invalid setting.
+    """
+    config[key] = value
+    with pytest.raises(ValueError, match=key):
+        app._resolve_execution(config)
+
+
 def test_estimator_batch_above_internal_chunk(config, tmp_path, monkeypatch):
     """Rechunk estimator outputs at the sink without changing its algorithm."""
     config.n_trials = 13

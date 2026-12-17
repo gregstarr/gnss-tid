@@ -1,0 +1,28 @@
+# @package _global_
+# Vary the satellite and receiver geometry while keeping the wave fixed.
+output:
+  experiment_id: orbit
+sampler:
+  type: orbit_gnss
+  n_rx: 64
+  n_sat: 32
+  lat_range: [35, 45]
+  lon_range: [-111, -99]
+  el_min: 15
+scenario:
+  sources:
+    - wave:
+        type: planar
+        wavelength_km: 480
+        period_min: 25
+        direction_deg: 55
+        amplitude_tecu: 0.2
+image:
+  latitude_limits: [34, 46]
+  longitude_limits: [-113, -97]
+  image_maker:
+    _target_: gnss_tid.image.MetpyImageMaker
+    hres: 25
+    hp_freq: null
+    neighbor_radius: 120
+    interp_type: linear

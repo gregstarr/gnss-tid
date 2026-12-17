@@ -1,0 +1,25 @@
+# @package _global_
+# Keep the source, seed, schedule and pixel spacing of the clean reference.
+defaults:
+  - packet
+  - _self_
+
+output:
+  experiment_id: irregular
+sampler:
+  type: random_spatial
+  mean_density: 0.0008
+  correlation_length_km: 180
+  correlation_time_s: 750
+  contrast: 1.1
+noise:
+  std_tecu: 0.015
+image:
+  image_maker:
+    _target_: gnss_tid.image.ScipyRbfImageMaker
+    hres: ${sampler.hres}
+    hp_freq: null
+    neighbor_radius: 60
+    neighbors: 12
+    kernel: multiquadric
+    smoothing: 0.25

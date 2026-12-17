@@ -110,8 +110,11 @@ def _resolve_source(src: DictConfig, index: int, n_trials: int, rng, ranges: dic
     common = {
         "wavelength_km": parameter("wavelength_km", w.wavelength_km),
         "period_s": parameter("period_s", w.period_min, lambda v: float(v) * 60),
-        "phase_rad": float(w.get("phase_rad", 0)),
-        "center_km": (float(w.get("center_x_km", 0)), float(w.get("center_y_km", 0))),
+        "phase_rad": parameter("phase_rad", w.get("phase_rad", 0)),
+        "center_km": (
+            parameter("center_x_km", w.get("center_x_km", 0)),
+            parameter("center_y_km", w.get("center_y_km", 0)),
+        ),
     }
     if w.type == "planar":
         direction = parameter(
@@ -329,15 +332,17 @@ def _resolve_execution(cfg: DictConfig):
         ValueError: If operational sizes or image window settings are invalid.
     """
     policy = gnss_tid.simulate.ChunkPolicy(**dict(cfg.get("chunks") or {}))
-    generation = int(cfg.get("generation_batch_size", 1))
+    generation = cfg.get("generation_batch_size", 1)
     for name, value in (
-        ("n_trials", int(cfg.n_trials)),
+        ("n_trials", cfg.n_trials),
         ("generation_batch_size", generation),
-        ("image.window", int((cfg.get("image") or {}).get("window", 1))),
-        ("image.step", int((cfg.get("image") or {}).get("step", 1))),
+        ("image.window", (cfg.get("image") or {}).get("window", 1)),
+        ("image.step", (cfg.get("image") or {}).get("step", 1)),
     ):
-        if value <= 0:
-            raise ValueError(f"{name} must be positive")
+        if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+            raise ValueError(f"{name} must be a positive integer")
+    if np.dtype(cfg.get("output_dtype", "float32")).kind != "f":
+        raise ValueError("output_dtype must be floating point to preserve dTEC")
     return policy, generation
 
 
@@ -618,6 +623,10 @@ def run_generation(
                 del data
     with xarray.open_zarr(data_fn) as images:
         _validate_coverage(images, trials, schedule, truth)
+        if cfg.get("debug_plot", False):
+            from gnss_tid.simulate.preview import save_preview
+
+            save_preview(images, data_fn.with_name("debug.png"))
     publish_completion(
         data_fn,
         started,

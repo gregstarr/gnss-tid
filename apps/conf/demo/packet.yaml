@@ -1,0 +1,24 @@
+# @package _global_
+# Clean reference for the noisy, irregularly sampled version in irregular.yaml.
+output:
+  experiment_id: packet
+sampler:
+  type: grid
+  xlim: [-600, 600]
+  ylim: [-600, 600]
+  hres: 20
+scenario:
+  sources:
+    - wave:
+        type: planar
+        wavelength_km: [200, 260]
+        period_min: [15, 20]
+        direction_deg: [15, 155]
+        amplitude_tecu: 0.25
+      envelope:
+        type: gaussian
+        sigma_u_km: 130
+        sigma_v_km: 200
+        center_u_km: -220
+        speed_ratio: 0.85
+        spreading_epsilon: [0.30, 0.45]

@@ -1,0 +1,32 @@
+# @package _global_
+# A drifting random envelope intersects a second, unbounded carrier.
+output:
+  experiment_id: crossing
+sampler:
+  type: grid
+  xlim: [-600, 600]
+  ylim: [-600, 600]
+  hres: 20
+noise:
+  std_tecu: 0.01
+scenario:
+  sources:
+    - wave:
+        type: planar
+        wavelength_km: 220
+        period_min: 18
+        direction_deg: 25
+        amplitude_tecu: 0.2
+      envelope:
+        type: random_field
+        motion: propagating
+        correlation_length_km: 180
+        correlation_time_s: 900
+        coverage: [0.4, 0.65]
+        seed: 73
+    - wave:
+        type: planar
+        wavelength_km: 320
+        period_min: 24
+        direction_deg: [100, 135]
+        amplitude_tecu: 0.1
