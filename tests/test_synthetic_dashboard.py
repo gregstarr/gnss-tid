@@ -3,6 +3,8 @@
 from pathlib import Path
 
 import numpy as np
+import panel as pn
+from bokeh.models import HoverTool, Plot, WheelZoomTool
 
 from gnss_tid import simulate as sim
 from gnss_tid.simulate.dashboard import _stores, dashboard
@@ -42,19 +44,31 @@ def test_switch_scenes_and_step_time(tmp_path: Path):
     paths = _stores(tmp_path)
     assert len(paths) == 2
     assert _stores(paths[0]) == _stores(paths[0].parent) == [paths[0]]
-    run, selection, playback, status, plot = dashboard(tmp_path).children
-    trial, source = selection.children
-    _, step = playback.children
+    selection, player, status, plot = dashboard(tmp_path)
+    run, trial, source = selection
+    assert isinstance(player, pn.widgets.Player)
+    assert isinstance(plot, pn.pane.HoloViews)
     assert trial.value == 2 and source.value == 0
-    assert "100.0 km" in status.value
-    first = bytes(plot.value)
-    assert first.startswith(b"\x89PNG")
+    assert "100.0 km" in status.object
+    root = plot.get_root()
+    maps = list(root.select({"type": Plot}))
+    assert len(maps) == 6
+    assert all(
+        m.x_range is maps[0].x_range and m.y_range is maps[0].y_range for m in maps
+    )
+    assert list(root.select({"type": HoverTool}))
+    assert list(root.select({"type": WheelZoomTool}))
+    saved = next(m for m in maps if "Saved dTEC" in m.title.text)
+    raster = saved.renderers[0].data_source
+    first = raster.data["image"][0].copy()
+    saved.x_range.start = -10
     trial.value = 9
-    step.value = 1
-    assert "141.4 km" in status.value and "10.0 km" in status.value
-    assert bytes(plot.value) != first
-    source.index = 1
-    assert "Circular" in status.value
-    run.index = 1
-    assert source.disabled and step.value == 0
-    assert "Noise control" in status.value and plot.value
+    player.value = 1
+    assert "141.4 km" in status.object and "10.0 km" in status.object
+    assert not np.array_equal(first, raster.data["image"][0])
+    assert all(m.x_range.start == -10 for m in maps)
+    source.value = 1
+    assert "Circular" in status.object
+    run.value = paths[1]
+    assert source.disabled and player.value == 0
+    assert "Noise control" in status.object and len(plot.object) == 4

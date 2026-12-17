@@ -39,6 +39,7 @@ dev = [
     "ipywidgets>=8.1",
     "jupyter-bokeh>=4.1",
     "nb-clean>=4.0",
+    "panel>=1.8",
     "pytest>=9.1",
     "ruff>=0.16",
 ]

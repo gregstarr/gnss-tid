@@ -717,6 +717,7 @@ dev = [
     { name = "ipywidgets" },
     { name = "jupyter-bokeh" },
     { name = "nb-clean" },
+    { name = "panel" },
     { name = "pytest" },
     { name = "ruff" },
 ]
@@ -753,6 +754,7 @@ dev = [
     { name = "ipywidgets", specifier = ">=8.1" },
     { name = "jupyter-bokeh", specifier = ">=4.1" },
     { name = "nb-clean", specifier = ">=4.0" },
+    { name = "panel", specifier = ">=1.8" },
     { name = "pytest", specifier = ">=9.1" },
     { name = "ruff", specifier = ">=0.16" },
 ]

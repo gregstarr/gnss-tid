@@ -1,14 +1,12 @@
 """Interactive inspection of completed synthetic experiments in Jupyter."""
 
 from html import escape
-from io import BytesIO
 from pathlib import Path
 
-import ipywidgets as widgets
+import holoviews as hv
 import numpy as np
+import panel as pn
 import xarray as xr
-from matplotlib import colormaps
-from matplotlib.figure import Figure
 
 from .geometry import ChunkPolicy
 from .truth import grid_truth
@@ -109,7 +107,7 @@ def _parameters(source: xr.Dataset, seconds: float) -> str:
     return f"{carrier}\n{envelope}"
 
 
-def _render(frame: xr.Dataset, source: int | None) -> tuple[str, bytes]:
+def _render(frame: xr.Dataset, source: int | None) -> tuple[str, list[hv.Image]]:
     """Render one scene with a time-invariant dTEC scale for the trial.
 
     Args:
@@ -120,7 +118,7 @@ def _render(frame: xr.Dataset, source: int | None) -> tuple[str, bytes]:
         source: Source label to isolate, or None for a noise control.
 
     Returns:
-        Escaped HTML for the readout and PNG bytes for the spatial panels.
+        Escaped HTML for the readout and HoloViews images for the linked maps.
     """
     noise = float(frame.attrs["noise_std_tecu"])
     total = float(abs(frame.amplitude_tecu).sum()) if source is not None else 0
@@ -151,7 +149,7 @@ def _render(frame: xr.Dataset, source: int | None) -> tuple[str, bytes]:
         description = _parameters(selected, seconds)
         panels.extend(
             [
-                (f"Source {source} · TECU", selected.source_dtec, *scale),
+                ("Selected source · TECU", selected.source_dtec, *scale),
                 ("Envelope · gain", selected.envelope, "viridis", 0, 1),
             ]
         )
@@ -164,99 +162,107 @@ def _render(frame: xr.Dataset, source: int | None) -> tuple[str, bytes]:
         coverage, label = frame.density, "Detector support"
     panels.append((label, coverage, "cividis", 0, float(coverage.fillna(0).max()) or 1))
 
-    columns = len(panels) // 2
-    fig = Figure(figsize=(3.95 * columns, 7.05), dpi=100)
-    axes = fig.subplots(2, columns, sharex=True, sharey=True)
-    fig.subplots_adjust(
-        left=0.75 / fig.get_figwidth(),
-        right=0.956,
-        top=0.94,
-        bottom=0.08,
-        wspace=0.28,
-        hspace=0.24,
-    )
-    for i, (ax, (name, values, cmap, low, high)) in enumerate(
-        zip(axes.flat, panels, strict=True)
-    ):
-        mesh = ax.pcolormesh(
-            frame.x,
-            frame.y,
-            values,
-            shading="nearest",
-            cmap=colormaps[cmap].with_extremes(bad="#d9dee6"),
-            vmin=low,
-            vmax=high,
+    maps = []
+    for name, values, cmap, low, high in panels:
+        image = hv.Image(
+            (frame.x.values, frame.y.values, values.values),
+            kdims=[hv.Dimension("x", unit="km"), hv.Dimension("y", unit="km")],
+            vdims=[hv.Dimension("value", label=name)],
+            label=name,
         )
-        ax.set_aspect("equal", adjustable="box")
-        ax.set_title(name, loc="left", fontsize=11, weight="bold", color="#1c344b")
-        ax.tick_params(labelsize=9)
-        if i >= columns:
-            ax.set_xlabel("x (km)")
-        if i % columns == 0:
-            ax.set_ylabel("y (km)")
-        bar = fig.colorbar(mesh, ax=ax, fraction=0.045, pad=0.035)
-        bar.ax.tick_params(labelsize=8)
-    buffer = BytesIO()
-    fig.savefig(buffer, format="png")
-    return f"<b>{escape(title)}</b><br>" + escape(description).replace(
-        "\n", "<br>"
-    ), buffer.getvalue()
+        maps.append(
+            image.opts(
+                cmap=cmap,
+                clim=(low, high),
+                colorbar=True,
+                clipping_colors={"NaN": "#d9dee6"},
+                tools=["hover"],
+                active_tools=["wheel_zoom"],
+                responsive=True,
+                data_aspect=1,
+                min_width=240,
+                min_height=220,
+                title=name,
+            )
+        )
+    text = f"<b>{escape(title)}</b><br>" + escape(description).replace("\n", "<br>")
+    return text, maps
 
 
-def dashboard(root: Path | str) -> widgets.Widget:
-    """Open a read-only viewer with run, trial, source and playback controls.
+def _map_stream(pipe: hv.streams.Pipe, index: int) -> hv.DynamicMap:
+    """Follow one image in a synchronized frame update.
+
+    Args:
+        pipe: A shared stream carrying all maps for a single frame.
+        index: Position of this image in each frame.
+
+    Returns:
+        A DynamicMap that keeps its Bokeh axis ranges across frame changes.
+    """
+    return hv.DynamicMap(lambda data: data[index], streams=[pipe])
+
+
+def dashboard(root: Path | str) -> pn.viewable.Viewable:
+    """Open a read-only Panel viewer with linked HoloViews maps and playback.
 
     Args:
         root: Directory of experiments, one experiment, or its images.zarr.
 
     Returns:
-        Jupyter widget displaying the newest run or a message if none exist.
+        Panel layout showing the newest run or a message if none exist.
     """
     root = Path(root).expanduser()
     stores = _stores(root)
     if not stores:
-        return widgets.HTML(
+        return pn.pane.HTML(
             f"No completed runs found in {escape(str(root))}. Set DATA and rerun."
         )
-    run = widgets.Dropdown(
-        description="Run",
-        options=[
-            (p.parent.name if len(stores) == 1 else str(p.parent.relative_to(root)), p)
+    if not hv.Store.renderers.get("bokeh"):
+        hv.extension("bokeh")
+    run = pn.widgets.Select(
+        label="Run",
+        options={
+            (p.parent.name if len(stores) == 1 else str(p.parent.relative_to(root))): p
             for p in stores
-        ],
-        layout={"width": "98%"},
+        },
+        sizing_mode="stretch_width",
     )
-    trial = widgets.Dropdown(description="Trial")
-    source = widgets.Dropdown(description="Source")
-    play = widgets.Play(interval=800, repeat=False)
-    step = widgets.IntSlider(
-        description="Frame", continuous_update=False, layout={"width": "65%"}
+    trial = pn.widgets.Select(label="Trial", width=95)
+    source = pn.widgets.Select(label="Source", width=95)
+    player = pn.widgets.Player(
+        label="Frame",
+        start=0,
+        end=1,
+        interval=500,
+        show_value=True,
+        loop_policy="once",
+        sizing_mode="stretch_width",
     )
-    widgets.jslink((play, "value"), (step, "value"))
-    status = widgets.HTML()
-    plot = widgets.Image(format="png", layout={"max_width": "100%"})
-    images = scene = None
+    status = pn.pane.HTML(sizing_mode="stretch_width", styles={"line-height": "1.55"})
+    plot = pn.pane.HoloViews(backend="bokeh", sizing_mode="stretch_width")
+    images = scene = pipe = None
     updating = False
 
-    def refresh(change=None):
-        """Handle one widget event and update the scene.
+    def refresh(event=None):
+        """Apply one control change, computing only the selected frame.
 
         Args:
-            change: Optional trait change describing the triggering control.
+            event: Panel parameter event, or None on first display.
 
         Returns:
-            None. Rebuilds the lazy graph only when trial or store changes.
+            None. Updates a shared stream, resetting zoom only on run changes.
         """
-        nonlocal images, scene, updating
+        nonlocal images, scene, pipe, updating
         if updating:
             return
         updating = True
         try:
-            if change is None or change["owner"] is run:
-                play.playing = False
+            trigger = event.obj if event is not None else run
+            if trigger is run:
+                player.direction = 0
                 if images is not None:
                     images.close()
-                images = scene = None
+                images = scene = pipe = None
                 path = run.value
                 images = xr.open_zarr(path)
                 if (
@@ -267,28 +273,43 @@ def dashboard(root: Path | str) -> widgets.Widget:
                         "Missing completion marker. Select a completed experiment."
                     )
                 trial.options = images.trial.values.tolist()
-                trial.index = 0
+                trial.value = trial.options[0]
                 source.options = (
                     images.source.values.tolist() if "source" in images.dims else []
                 )
-                source.index = 0 if source.options else None
+                source.value = source.options[0] if source.options else None
                 source.disabled = not source.options
-                step.value = play.value = 0
-                play.max = step.max = images.sizes["time"] - 1
-            if scene is None or change["owner"] is trial:
+                player.value = 0
+                player.end = images.sizes["time"] - 1
+                player.disabled = player.end == 0
+            if trigger is trial or scene is None:
                 scene = _trial(images, trial.value)
-            status.value, plot.value = _render(
-                scene.isel(time=step.value).compute(), source.value
-            )
+            frame = scene.isel(time=player.value).compute()
+            status.object, maps = _render(frame, source.value)
+            if pipe is None:
+                pipe = hv.streams.Pipe(data=maps)
+                layers = [_map_stream(pipe, i) for i in range(len(maps))]
+                plot.object = (
+                    hv.Layout(layers)
+                    .cols(len(maps) // 2)
+                    .opts(shared_axes=True, merge_tools=True, toolbar="above")
+                )
+            else:
+                pipe.send(maps)
         except Exception as error:
-            status.value = f"<b>Cannot display run</b> · {escape(str(error))}"
-            plot.value = b""
+            player.direction = 0
+            status.object = f"<b>Cannot display run</b> · {escape(str(error))}"
+            plot.object = pipe = None
         finally:
             updating = False
 
-    for control in (run, trial, source, step):
-        control.observe(refresh, names="value")
+    for control in (run, trial, source, player):
+        control.param.watch(refresh, "value")
     refresh()
-    return widgets.VBox(
-        [run, widgets.HBox([trial, source]), widgets.HBox([play, step]), status, plot]
+    return pn.Column(
+        pn.Row(run, trial, source, sizing_mode="stretch_width"),
+        player,
+        status,
+        plot,
+        sizing_mode="stretch_width",
     )

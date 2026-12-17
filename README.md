@@ -32,14 +32,22 @@ last frames of trial 0 share a color scale. Set `debug_plot=false` to skip it.
 The suite keeps the resolved Hydra run settings and logs under
 `<output.root>/hydra/`.
 
-Open [synthetic_dashboard.ipynb](synthetic_dashboard.ipynb) in a Jupyter
-client with widget support, choose the project's `.venv` kernel and **Run All**.
-Choose a run, trial and source, then play or step through frames. Set `DATA`
-to a suite directory, a single run directory or an `images.zarr` path to
-narrow the selection. Keep the adjacent `images.zarr_status.zarr` when
-copying data. The maps show saved dTEC, analytical truth, the difference,
-the selected source, its envelope and sample coverage. The readout tracks
-the selected source's parameters and evolving packet width and position.
+The [notebook dashboard](synthetic_dashboard.ipynb) uses HoloViews with
+the Bokeh backend and Panel controls. Run `uv sync --locked` to install the
+project's development dependencies. Open the notebook in JupyterLab or
+VS Code with Jupyter support, select the project's `.venv` kernel and
+**Run All**. Keep the kernel running while you explore.
+
+The dashboard finds completed runs under `/disk1/tid/users/starr/results`
+on Sagan or `./results` locally. Set `DATA` to a suite directory, a run
+directory or an `images.zarr` path to narrow the list. Keep the adjacent
+`images.zarr_status.zarr` when copying data.
+
+Choose a **Run**, **Trial** and **Source**. Use the **Frame** player to
+step through time or play the sequence. The readout tracks the selected
+source's parameters, position and width. Hover to read pixel values, then
+zoom or pan in one map to compare the same area across the saved dTEC,
+analytical truth, difference, isolated source, envelope and sample coverage.
 
 ### Generation and estimation
 
