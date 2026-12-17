@@ -380,7 +380,10 @@ def test_truth_multisource_and_zero_source_metadata():
         REF,
     )
     truth = simulate._attach_truth(data, scene)
-    assert "lam" not in truth.coords
+    assert truth.lam.dims == truth.tau.dims == truth.dir.dims == ("trial", "source")
+    np.testing.assert_allclose(truth.lam, [[300, 400], [300, 400]])
+    np.testing.assert_allclose(truth.tau, [[10, 15], [10, 15]])
+    np.testing.assert_allclose(truth.dir, [[0, np.nan], [0, np.nan]])
     assert truth.source.size == 2
     np.testing.assert_allclose(truth.amplitude_tecu, [[-1.0, 2.0], [-1.0, 2.0]])
     xr.testing.assert_identical(

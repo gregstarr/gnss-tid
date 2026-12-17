@@ -274,5 +274,5 @@ def add_noise(
         chunks = dict(zip(field.dims, field.chunks, strict=True))
         noise = noise.chunk(chunks)
     result = field + noise
-    result.attrs = {**field.attrs, **noise.attrs}
+    result.attrs = {**field.attrs, **noise.attrs, "noise_std_tecu": scale}
     return result

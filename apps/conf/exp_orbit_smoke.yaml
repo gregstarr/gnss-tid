@@ -3,8 +3,6 @@ defaults:
   - experiment: smoke
   - _self_
 
-density_threshold: 2
-
 sampler:
   type: orbit_gnss
   n_rx: 8

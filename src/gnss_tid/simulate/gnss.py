@@ -831,9 +831,9 @@ class OrbitGNSSSampler:
     def _satellite_motion(self, rng: np.random.Generator):
         """Build a deterministic satellite motion function from fixed elements.
 
-        Uses circular orbits at a common radius with fixed inclination and
-        phase per satellite, giving a reproducible ephemeris-free geometry
-        that changes with time.
+        A GPS satellite makes two inertial revolutions per sidereal day
+        (about 11 h 58 min per orbit). Rotate the orbital nodes westward
+        to express the positions in the Earth-fixed receiver frame.
 
         Args:
             rng: Geometry random generator.
@@ -844,9 +844,8 @@ class OrbitGNSSSampler:
         """
         radius = 26560.0
         inclination = np.radians(55.0)
-        # use a faster-than-realistic orbital period so short smoke windows
-        # see changing geometry
-        omega = 2 * np.pi / 3600.0  # 1-hour orbital period
+        earth_rate = 2 * np.pi / 86164.0905  # radians per second
+        omega = 2 * earth_rate
         phases = rng.uniform(0, 2 * np.pi, self.n_sat)
         nodes = rng.uniform(0, 2 * np.pi, self.n_sat)
         cos_i, sin_i = np.cos(inclination), np.sin(inclination)
@@ -860,15 +859,13 @@ class OrbitGNSSSampler:
             Returns:
                 Shape ``(N, 3)`` satellite ECEF coordinates in km.
             """
-            out = np.empty((len(phases), 3))
-            for i, (phase, node) in enumerate(zip(phases, nodes, strict=True)):
-                angle = phase + omega * t_seconds
-                x_orb = radius * np.cos(angle)
-                y_orb = radius * np.sin(angle) * cos_i
-                z_orb = radius * np.sin(angle) * sin_i
-                c, s = np.cos(node), np.sin(node)
-                out[i] = [x_orb * c - y_orb * s, x_orb * s + y_orb * c, z_orb]
-            return out
+            angle = phases + omega * t_seconds
+            longitude = nodes - earth_rate * t_seconds
+            c, s = np.cos(longitude), np.sin(longitude)
+            x_orb = radius * np.cos(angle)
+            y_orb = radius * np.sin(angle) * cos_i
+            z_orb = radius * np.sin(angle) * sin_i
+            return np.column_stack((x_orb * c - y_orb * s, x_orb * s + y_orb * c, z_orb))
 
         return position
 

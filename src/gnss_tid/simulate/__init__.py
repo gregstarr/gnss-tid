@@ -66,6 +66,7 @@ from .sampling import (
     GridSampler,
     RandomSpatialSampler,
 )
+from .truth import grid_truth
 
 __all__ = [
     "NOISE_TILE_SIZE",
@@ -101,6 +102,7 @@ __all__ = [
     "build_master_windows",
     "build_rx_metadata_from_ecef",
     "ecef_to_geodetic",
+    "grid_truth",
     "join_receiver_metadata",
     "master_epochs",
     "noise_stream",

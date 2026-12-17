@@ -124,6 +124,23 @@ class TestRayConsistency:
 class TestOrbitGNSSSampler:
     """Geometry-only orbit sampler behavior."""
 
+    def test_gps_orbital_period_and_earth_rotation(self):
+        """Check seeded satellite positions over a sidereal day. Returns None."""
+        position = OrbitGNSSSampler()._satellite_motion(np.random.default_rng(12))
+        day = 86164.0905
+        start = position(0)
+        np.testing.assert_allclose(np.linalg.norm(start, axis=1), 26560)
+        assert not np.allclose(position(3600), start)
+        # After a quarter orbit undo Earth's 45 degree rotation. In inertial
+        # coordinates the satellite radius vectors should be perpendicular.
+        c = np.sqrt(0.5)
+        quarter = position(day / 8) @ np.array([[c, c, 0], [-c, c, 0], [0, 0, 1]])
+        np.testing.assert_allclose(
+            (quarter * start).sum(axis=1) / 26560**2, 0, atol=1e-12
+        )
+        np.testing.assert_allclose(position(day / 2), start * [-1, -1, 1], atol=1e-8)
+        np.testing.assert_allclose(position(day), start, atol=1e-8)
+
     def test_rows_same_shape_as_real_sampler(self, proj):
         """Verify output shape matches the RealGNSSSampler contract."""
         sampler = OrbitGNSSSampler(

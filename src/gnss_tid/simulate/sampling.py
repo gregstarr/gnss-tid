@@ -109,6 +109,7 @@ class GridSampler:
                 da.from_array(t_seconds, chunks=-1), coords=[("time", time)]
             ),
             time=xr.DataArray(time, coords=[("time", time)]),
+            cell_area_km2=self.hres**2,
         )
 
     def sample_chunked(
@@ -143,7 +144,7 @@ class RandomSpatialSampler:
     A seeded density field evolves smoothly in space and time. At every epoch,
     a fresh inhomogeneous Poisson draw produces point locations from that
     epoch's density. This isolates clustered sampling coverage from the
-    simulated wave field and keeps the GNSS point geometry shared across trials.
+    simulated wave field. The generation app seeds a new sampler for each trial.
 
     Attributes:
         mean_density: Target mean observations per km squared (positive).

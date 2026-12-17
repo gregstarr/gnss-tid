@@ -12,7 +12,14 @@ from dask.callbacks import Callback
 from distributed import Client, Event, LocalCluster
 
 from gnss_tid.image import ScipyRbfImageMaker
-from gnss_tid.simulate import GNSSSamples, Scenario, apply_gap_mask, build_gnss_dataset
+from gnss_tid.simulate import (
+    GNSSSamples,
+    Scenario,
+    apply_gap_mask,
+    build_gnss_dataset,
+    grid_truth,
+)
+from gnss_tid.simulate.storage import write_batch
 
 REF = np.datetime64("2025-01-01T00:00:00", "ns")
 KERNEL_CALLS = []
@@ -127,6 +134,42 @@ def test_images_build_without_tasks_and_share_density():
     assert (result.density.isel(time=[1, 3]) == 0).all()
     assert result.attrs["geometry"] == "cartesian"
     assert "reconstruction_height_km" not in result.image.attrs
+
+
+def test_observation_density_including_edges_and_gaps(tmp_path):
+    """Check unfiltered neighborhood counts on a zero-source control.
+
+    Args:
+        tmp_path: Temporary directory for one synthetic image store.
+
+    Returns:
+        None. Checks the count, measurement density and detector support
+        separately at boundaries, in overlapping windows and in a gap.
+    """
+    samples, field, control = image_inputs(slots=(0, 0, 1, 1), n_epochs=4)
+    maker = ScipyRbfImageMaker(
+        hres=1, hp_freq=None, neighbor_radius=2, kernel="linear", degree=0
+    )
+    maker.initialize_from_cartesian_bounds((0, 8), (0, 8))
+    images = build_gnss_dataset(samples, field, control, maker, window=2, step=1)
+    path = tmp_path / "images.zarr"
+    write_batch(images, path, first=True)
+    with xr.open_zarr(path) as saved:
+        truth = grid_truth(saved).compute()
+    assert "source" not in truth.dims and "snr_db" not in truth
+    np.testing.assert_array_equal(truth.clean_dtec, 0)
+    assert truth.measurement_count.dtype == np.int32
+    assert truth.measurement_count.attrs["radius_km"] == 2
+    np.testing.assert_array_equal(truth.measurement_count.isel(time=2), 0)
+    # Observations are at (i, i). A point exactly two km away is excluded.
+    counts = truth.measurement_count.sel(trial=9)
+    np.testing.assert_array_equal(counts.sel(x=0, y=0), [2, 0, 0])
+    np.testing.assert_array_equal(counts.sel(x=2, y=0), [1, 0, 0])
+    np.testing.assert_array_equal(counts.sel(x=2, y=2), [3, 2, 0])
+    np.testing.assert_allclose(
+        truth.measurement_density, truth.measurement_count / (4 * np.pi)
+    )
+    assert truth.density.isel(time=0, x=0, y=0).isnull().all()
 
 
 def test_overlapping_windows_share_field_and_geometry_sources():

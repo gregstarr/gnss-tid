@@ -273,12 +273,15 @@ class GridSamples:
         t_seconds: 1-D coordinate array (dim ``time``, seconds relative to
             the scenario epoch).
         time: Actual datetime timestamps (dim ``time``).
+        cell_area_km2: Area represented by one measurement, including when
+            the grid has only one pixel along an axis.
     """
 
     x: xr.DataArray
     y: xr.DataArray
     t_seconds: xr.DataArray
     time: xr.DataArray
+    cell_area_km2: float | None = None
 
 
 @dataclass

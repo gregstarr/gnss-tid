@@ -4,7 +4,7 @@ defaults:
   - _self_
 
 n_trials: 100
-batch_size: 10
+generation_batch_size: 10
 
 scenario:
   sources:

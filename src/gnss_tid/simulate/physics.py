@@ -386,6 +386,38 @@ class Source:
             _validate_finite(self.amplitude_tecu, "amplitude_tecu"),
         )
 
+    def phase_and_envelope(self, x, y, t_seconds):
+        """Evaluate the carrier and envelope used by measurements and grid truth.
+
+        Args:
+            x, y: Local km, as scalars, broadcast arrays or aligned DataArrays
+                sharing obs or carrying independent x and y coordinates.
+            t_seconds: Seconds from the scenario reference epoch, scalar or
+                array on obs or time, aligned with the requested positions.
+
+        Returns:
+            Phase (rad) and dimensionless envelope. DataArrays retain the
+            participating sample and trial coordinates. No envelope gives 1.
+        """
+        u, v = self.wave.uv(x, y)
+        phase = self.wave.phase(u, t_seconds)
+        if self.envelope is not None:
+            phase_speed = self.wave.wavelength_km / self.wave.period_s
+            envelope = self.envelope.amplitude(
+                u,
+                v,
+                t_seconds,
+                phase_speed,
+                spread_transverse=(
+                    isinstance(self.wave, PlanarWave)
+                    and isinstance(self.envelope, GaussianEnvelope)
+                    and self.envelope.sigma_v_km is not None
+                ),
+            )
+        else:
+            envelope = 1.0
+        return phase, envelope
+
 
 @dataclass(frozen=True)
 class Scenario:
@@ -506,23 +538,7 @@ class Scenario:
         """
         total = None
         for source in sources:
-            u, v = source.wave.uv(x, y)
-            phase = source.wave.phase(u, t_seconds)
-            if source.envelope is not None:
-                phase_speed = source.wave.wavelength_km / source.wave.period_s
-                envelope = source.envelope.amplitude(
-                    u,
-                    v,
-                    t_seconds,
-                    phase_speed,
-                    spread_transverse=(
-                        isinstance(source.wave, PlanarWave)
-                        and isinstance(source.envelope, GaussianEnvelope)
-                        and source.envelope.sigma_v_km is not None
-                    ),
-                )
-            else:
-                envelope = 1.0
+            phase, envelope = source.phase_and_envelope(x, y, t_seconds)
             contribution = source.amplitude_tecu * envelope * np.cos(phase)
             total = contribution if total is None else total + contribution
         return total

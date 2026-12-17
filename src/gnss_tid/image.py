@@ -175,6 +175,20 @@ class ImageMakerBase(ABC):
             coordinates. Each value is the rolling-mean count of observations
             strictly closer than ``threshold`` to the corresponding grid point.
         """
+        density, _ = self.density_and_counts(x, y, threshold)
+        return xarray.DataArray(density, coords=[self.yp, self.xp], dims=["y", "x"])
+
+    def density_and_counts(self, x, y, threshold):
+        """Compute detector support and actual observation counts in one query.
+
+        Args:
+            x, y: Paired observation positions in Cartesian km.
+            threshold: Strict neighborhood radius in km.
+
+        Returns:
+            Two NumPy arrays on the initialized (y, x) grid. The centered
+            7 by 7 mean has NaN borders, while raw counts include every pixel.
+        """
         tree = cKDTree(np.column_stack((x, y)))
         # query_ball_point includes points at r; move r down one float to retain <.
         radius = np.nextafter(threshold, -np.inf)
@@ -183,7 +197,7 @@ class ImageMakerBase(ABC):
         # Counts are finite. NaN padding preserves the centered rolling mean's
         # requirement for a complete 7 x 7 neighborhood, even on tiny grids.
         density = convolve2d(w, np.ones((7, 7)), mode="same", fillvalue=np.nan) / 49
-        return xarray.DataArray(density, coords=[self.yp, self.xp], dims=["y", "x"])
+        return density, w.astype(np.int32)
 
 
 class MetpyImageMaker(ImageMakerBase):

@@ -1,8 +1,7 @@
 # @package _global_
 # Common settings for apps/synthetic_exp.py. Presets override these values.
 seed: 1234
-batch_size: 1  # Estimation batches. Generation follows this unless overridden.
-generation_batch_size: ${batch_size}
+generation_batch_size: 1
 chunks: {}
 output_dtype: float32
 save: true
@@ -15,16 +14,6 @@ reference_time: ${sampler.start_time}
 
 noise:
   std_tecu: 0.02
-
-# Used only when estimate=true.
-estimate: true
-nfft: 128
-block_size: 32
-step_size: 8
-norm: patch
-smooth_win: 9
-q_threshold: 0.95
-density_threshold: 5
 
 output:
   root: ./results

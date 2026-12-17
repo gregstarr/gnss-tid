@@ -9,22 +9,37 @@ the height that maximises spectral power, and fits a circular-wavefront source
 
 ## Synthetic experiments
 
-The [default experiment](apps/conf/exp_config.yaml) reconstructs images from
-irregular observations of a moving wave packet. Inspect all effective settings
-without starting Dask, then try two trials with three epochs each.
+The [generator](apps/synthetic_exp.py) writes images, measurement coverage
+and the parameters of every wave to `results/<run>/images.zarr`. The
+[estimator](apps/estimate_synthetic.py) reads these images independently.
+To try two overlapping waves, generate two trials and replace `<run>` with
+the printed run directory in the estimation commands.
 
 ```sh
 uv run python apps/synthetic_exp.py --cfg job --resolve
-uv run python apps/synthetic_exp.py n_trials=2 sampler.end_time=2025-01-01T00:02:00
+uv run python apps/synthetic_exp.py --config-name exp_grid_multi_source n_trials=2
+uv run python apps/estimate_synthetic.py input=results/<run>/images.zarr
+uv run python apps/estimate_synthetic.py input=results/<run>/images.zarr block_size=24 output=results/<run>/patch24.zarr
 ```
 
-The default run writes ten trials to `results/<run>/images.zarr`. Add
-`estimate=true` to also write detector output to `results.zarr`.
+The estimator writes `results.zarr` beside its input by default. Choose a new
+`output` path to rerun it with different settings. Results record the
+`input_store` and `detector_settings` attributes. Each app publishes its own
+`<product>.zarr_status.zarr` marker after verifying the saved data. The
+estimator rejects incomplete new image stores and existing output paths.
+The old `estimate=true` switch has been removed.
+
+The [default experiment](apps/conf/exp_config.yaml) reconstructs ten trials
+from irregular observations of a moving wave packet.
 
 Each `random_spatial` trial samples a new evolving density field and point
 locations. Each `orbit_gnss` trial generates a new network, except for explicitly
-supplied receiver or satellite coordinates. Grid and recorded GNSS runs use
-the input coordinates. The experiment `seed` controls wave parameters, noise
+supplied receiver or satellite coordinates. Generated satellites follow
+circular GPS-like orbits at 26,560 km from Earth's center, inclined 55°.
+They orbit twice per sidereal day (about 11 h 58 min per orbit) while Earth
+rotates beneath them. Explicit satellite positions stay fixed in the
+Earth-fixed frame. Grid and recorded GNSS runs use the input coordinates.
+The experiment `seed` controls wave parameters, noise
 and simulated geometry. Each global trial number selects a separate NumPy
 SeedSequence child for its geometry. The resulting `geometry_seed(trial)`
 coordinate in `images.zarr` replaces the old run-wide attribute. Changing
@@ -38,15 +53,73 @@ include `_trial_<number>`.
 | `image.image_maker.neighbors` | Points used in each local RBF interpolation. Affects both runtime and reconstruction quality. |
 | `image.image_maker.neighbor_radius` | Radius in km for counting observations in the density map. |
 | `generation_batch_size` | Trials prepared together for each image write. Lower this to reduce peak memory. |
-| `batch_size` | Trials estimated together. Generation follows this value unless separately overridden. |
+| `batch_size` | Trials estimated together in the separate estimation app. |
 
 [Common settings](apps/conf/experiment/default.yaml) include the schedule,
-noise, estimator and output defaults. Use `--config-name exp_grid` for direct
+noise and output defaults. [Estimator settings](apps/conf/estimate_synthetic.yaml)
+control patch size, FFT, stride, smoothing and thresholds. Use
+`--config-name exp_grid` for direct
 grid sampling or `exp_grid_multi_source` for two sources. The three smaller
 presets (`exp_grid_smoke`, `exp_orbit_smoke`, `exp_real_gnss_smoke`) inherit
 [a fixed wave](apps/conf/experiment/smoke.yaml). The recorded GNSS preset
-requires `sampler.files`. The multi-source and smoke presets discard successful
-run products unless you pass `save=true`.
+requires `sampler.files`. All presets retain images by default. Use
+`save=false` only for disposable generation checks. To reproduce the former
+orbit smoke detector settings, pass `density_threshold=2` to the estimator.
+
+### Ground truth at every pixel
+
+The compact coordinates in `images.zarr` describe the waves before sampling.
+The original aliases assumed one wavelength, period and direction per trial.
+For simultaneous waves, `lam` (km), `tau` (minutes) and `dir` (radians
+counterclockwise from +x) now have dimensions `(trial, source)`. A single
+wave retains the original `(trial,)` aliases. A circular source has no
+single direction, so its `dir` is NaN.
+
+[grid_truth](src/gnss_tid/simulate/truth.py) evaluates the wave and envelope
+equations at every image coordinate and window start. It uses the saved
+reference epoch even when you select later times. The arrays are lazy, so
+select a frame or a few variables before computing.
+
+```python
+import xarray as xr
+from gnss_tid.simulate import grid_truth
+
+with xr.open_zarr("results/<run>/images.zarr") as images:
+    truth = grid_truth(images)
+    frame = truth.sel(trial=0).isel(time=0).compute()
+    first_wave = frame.sel(source=0)
+    speed = first_wave.speed_m_s
+    observed = frame.measurement_count > 0
+```
+
+| Dimensions | Fields and meaning |
+| --- | --- |
+| `trial, source, time, y, x` | `wavelength_km`, `period_s`, `speed_m_s` (phase speed), `direction_rad` (radial for a circular wave, undefined at its center) and `phase_rad`. |
+| `trial, source, time, y, x` | `envelope` (unitless, 1 for an unbounded carrier), `local_amplitude_tecu` (signed amplitude times envelope), `source_dtec` and `snr_db`. |
+| `trial, time, y, x` | `clean_dtec` sums the selected waves with their phases intact. It is zero for an empty source list. |
+| `trial, time, y, x` | `measurement_count`, `measurement_density` and the detector's original `density`. Coverage is shared by all waves. |
+
+For each source, `snr_db = 10 log10((A E)² / (2 σ²))` compares its local
+cycle-mean signal power with the configured measurement noise variance.
+It excludes other waves, interpolation and filtering. A noiseless nonzero
+signal gives +∞, a zero signal with noise gives −∞, and zero over zero is
+undefined. Physical truth remains available in gaps.
+
+For scattered samples, `measurement_count` counts observations strictly
+inside the configured radius at each pixel, including image edges, over the
+whole image window. Dividing by the full disk area gives
+`measurement_density` in observations/km² per window. The detector uses a
+7 × 7 mean of counts, with NaNs at incomplete borders. Empty windows have
+zero counts. Older scattered stores lack raw counts, so only detector
+`density` is available there. Direct grids have one measurement per pixel,
+with density equal to the reciprocal of cell area. Their detector
+`density` remains a compatibility constant.
+
+To compare truth with estimates at patch centers, use
+`truth.sel(x=results.px, y=results.py)` with the opened estimates dataset.
+Compare `period_s / 60` with `results.period` in minutes and `speed_m_s`
+with the magnitude `abs(results.phase_velocity)`. Keep
+the `source` axis when waves overlap or select the wave of interest.
 
 ### Reconstruction and reproducibility
 
@@ -58,7 +131,7 @@ observations, wave parameters and noise stay the same.
 
 The choice was checked on 12 paired trials using seed 1234. Each pair used
 the same simulated observations from the full 3,000 km square and the same
-noise. Reconstruction used the central 49 � 49 grid at 20 km spacing for
+noise. Reconstruction used the central 49 × 49 grid at 20 km spacing for
 49 one-minute epochs. The timing covers interpolation and high-pass filtering.
 It excludes geometry, density, storage and estimation.
 

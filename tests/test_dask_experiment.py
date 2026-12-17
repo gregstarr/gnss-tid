@@ -15,9 +15,10 @@ import zarr
 from dask.callbacks import Callback
 from omegaconf import OmegaConf
 
-from apps import synthetic_exp as app
+from apps import estimate_synthetic as detector, synthetic_exp as app
 from gnss_tid import simulate as sim
 from gnss_tid.coords import Local2D
+from gnss_tid.simulate import storage
 
 
 @pytest.fixture
@@ -30,7 +31,6 @@ def config():
             "generation_batch_size": 2,
             "seed": 13,
             "reference_time": "2025-01-01T00:00:00",
-            "estimate": False,
             "output_dtype": "float32",
             "nfft": 4,
             "block_size": 4,
@@ -99,9 +99,11 @@ def _check_trial_chunks(path):
 @pytest.mark.parametrize("estimate", [False, True])
 def test_grid_roundtrip_batches_truth_and_completion(config, tmp_path, estimate):
     """Reopen sampled truth/aliases and results across a short final batch."""
-    config.estimate = estimate
     images, results = tmp_path / "images.zarr", tmp_path / "results.zarr"
-    app.run_grid_experiment(config, images, results, None)
+    app.run_generation(config, images, None)
+    assert not results.exists()
+    if estimate:
+        detector.run_estimation(config, images, results)
     with xr.open_zarr(images) as back:
         np.testing.assert_array_equal(back.trial, np.arange(config.n_trials))
         scenario, _ = app._resolve_scenario(config, np.datetime64(config.reference_time))
@@ -109,7 +111,7 @@ def test_grid_roundtrip_batches_truth_and_completion(config, tmp_path, estimate)
             xr.Dataset(coords={"trial": np.arange(config.n_trials)}), scenario
         )
         app._validate_coverage(
-            back, None, np.arange(config.n_trials), back.time.values, expected_truth
+            back, np.arange(config.n_trials), back.time.values, expected_truth
         )
         samples = app._resolve_sampler(config).sample_chunked(
             np.datetime64(config.reference_time)
@@ -132,18 +134,59 @@ def test_grid_roundtrip_batches_truth_and_completion(config, tmp_path, estimate)
         assert not results.exists()
     with xr.open_zarr(str(images) + "_status.zarr") as status:
         assert status.attrs["status"] == "complete"
-        assert status.attrs["estimated"] == estimate
+        assert not status.attrs["estimated"]
         assert status.trials.item() == config.n_trials
+    if estimate:
+        with xr.open_zarr(str(results) + "_status.zarr") as status:
+            assert status.attrs["estimated"] and status.trials.item() == config.n_trials
+
+
+def test_estimation_requires_completed_images_and_preserves_existing_results(
+    config, tmp_path
+):
+    """Run a second estimator configuration against a single completed input.
+
+    Args:
+        config: Small grid generation and estimator settings.
+        tmp_path: Isolated directory for the products.
+
+    Returns:
+        None. Checks marker requirements, output ownership and replay.
+    """
+    config.n_trials = 1
+    images, results = tmp_path / "images.zarr", tmp_path / "results.zarr"
+    app.run_generation(config, images, None)
+    marker = tmp_path / "images.zarr_status.zarr"
+    pending = marker.rename(tmp_path / "pending")
+    with pytest.raises(ValueError, match="incomplete"):
+        detector.run_estimation(config, images, results)
+    assert not results.exists()
+    pending.rename(marker)
+    with pytest.raises(ValueError, match="outside"):
+        detector.run_estimation(config, images, images / "results.zarr")
+    detector.run_estimation(config, images, results)
+    config.nfft = 8
+    with pytest.raises(FileExistsError):
+        detector.run_estimation(config, images, results)
+    detector.run_estimation(config, images, tmp_path / "alternate.zarr")
+    assert marker.exists() and (tmp_path / "alternate.zarr_status.zarr").exists()
+    with (
+        xr.open_zarr(results) as original,
+        xr.open_zarr(tmp_path / "alternate.zarr") as alternate,
+    ):
+        assert original.attrs["detector_settings"]["Nfft"] == 4
+        assert alternate.attrs["detector_settings"]["Nfft"] == 8
+        assert original.attrs["input_store"] == alternate.attrs["input_store"]
 
 
 def test_generation_batch_and_compute_chunks_preserve_output(config, tmp_path):
     """Operational batches and compute chunks do not alter physics or noise."""
     first = tmp_path / "first.zarr"
     second = tmp_path / "second.zarr"
-    app.run_grid_experiment(config, first, tmp_path / "unused", None)
+    app.run_generation(config, first, None)
     config.generation_batch_size = 3
     config.chunks = {"trial": 1, "time": 3, "x": 3, "y": 3}
-    app.run_grid_experiment(config, second, tmp_path / "unused", None)
+    app.run_generation(config, second, None)
     with xr.open_zarr(first) as a, xr.open_zarr(second) as b:
         xr.testing.assert_equal(a, b)
 
@@ -153,9 +196,8 @@ def test_estimator_batch_above_internal_chunk(config, tmp_path, monkeypatch):
     config.n_trials = 13
     config.generation_batch_size = 5
     config.batch_size = 11
-    config.estimate = True
     calls = []
-    original = app.gnss_tid.parameter.estimate_parameters_dask
+    original = detector.estimate_parameters_dask
 
     def observe(data, **kwargs):
         """Record estimator batch size and delegate the unchanged algorithm."""
@@ -164,8 +206,9 @@ def test_estimator_batch_above_internal_chunk(config, tmp_path, monkeypatch):
         assert max(params.period.chunksizes["trial"]) == 1
         return params
 
-    monkeypatch.setattr(app.gnss_tid.parameter, "estimate_parameters_dask", observe)
-    app.run_grid_experiment(config, tmp_path / "images", tmp_path / "results", None)
+    monkeypatch.setattr(detector, "estimate_parameters_dask", observe)
+    app.run_generation(config, tmp_path / "images", None)
+    detector.run_estimation(config, tmp_path / "images", tmp_path / "results")
     assert calls == [11, 2]
     _check_trial_chunks(tmp_path / "results")
 
@@ -186,7 +229,6 @@ def test_gnss_network_lifetime(config, tmp_path, monkeypatch, sampler_type, esti
         None. Checks saved trial seeds, image dimensions, and resource lifetimes.
     """
     config.sampler.type = sampler_type
-    config.estimate = estimate
     config.n_trials = 3
     config.sampler.mean_density = 0.1
     config.sampler.correlation_length_km = 10
@@ -231,7 +273,9 @@ def test_gnss_network_lifetime(config, tmp_path, monkeypatch, sampler_type, esti
 
     monkeypatch.setattr(sim, "prepare_geometry", prepare)
     monkeypatch.setattr(sim.PreparedGeometry, "release", observe_release)
-    app.run_gnss_experiment(config, tmp_path / "images", tmp_path / "results", None)
+    app.run_generation(config, tmp_path / "images", None)
+    if estimate:
+        detector.run_estimation(config, tmp_path / "images", tmp_path / "results")
     count = 1 if sampler_type == "real_gnss" else config.n_trials
     assert prepare.call_count == release.call_count == count
     _check_trial_chunks(tmp_path / "images")
@@ -265,7 +309,7 @@ def test_coverage_rejects_corrupt_store_without_completion(
     config, tmp_path, monkeypatch, corruption
 ):
     """Store-derived counts cannot certify missing labels, schedule, or truth."""
-    original = app._write_batch
+    original = app.write_batch
 
     def corrupt(data, path, *, first):
         """Inject a storage bug before the real sequential sink."""
@@ -279,9 +323,9 @@ def test_coverage_rejects_corrupt_store_without_completion(
             data = data.assign_coords(time=data.time + np.timedelta64(1, "s"))
         original(data, path, first=first)
 
-    monkeypatch.setattr(app, "_write_batch", corrupt)
+    monkeypatch.setattr(app, "write_batch", corrupt)
     with pytest.raises(RuntimeError, match="incomplete run"):
-        app.run_grid_experiment(config, tmp_path / "images", tmp_path / "results", None)
+        app.run_generation(config, tmp_path / "images", None)
     assert not Path(str(tmp_path / "images") + "_status.zarr").exists()
 
 
@@ -295,7 +339,7 @@ def test_sink_failure_releases_geometry_and_preserves_partial(
     config.sampler.diagnostics_path = str(tmp_path / "geometry")
     released = Mock()
     original_release = sim.PreparedGeometry.release
-    original_write = app._write_batch
+    original_write = app.write_batch
 
     def release(geometry):
         """Observe release of persisted geometry on a failing generation sink."""
@@ -309,9 +353,9 @@ def test_sink_failure_releases_geometry_and_preserves_partial(
         original_write(data, path, first=first)
 
     monkeypatch.setattr(sim.PreparedGeometry, "release", release)
-    monkeypatch.setattr(app, "_write_batch", fail_append)
+    monkeypatch.setattr(app, "write_batch", fail_append)
     with pytest.raises(OSError, match="injected"):
-        app.run_gnss_experiment(config, tmp_path / "images", tmp_path / "results", None)
+        app.run_generation(config, tmp_path / "images", None)
     assert released.call_count == 2 * config.generation_batch_size
     assert (tmp_path / "images").exists()
     assert not Path(str(tmp_path / "images") + "_status.zarr").exists()
@@ -328,18 +372,18 @@ def test_main_owned_client_and_cleanup(config, tmp_path, monkeypatch, fail):
     config.output = {"root": str(tmp_path), "experiment_id": "test"}
     client = Mock(dashboard_link="test")
     monkeypatch.setattr(app.hydra.utils, "instantiate", lambda _cfg: client)
-    original = app.run_grid_experiment
+    original = app.run_generation
 
-    def run(cfg, images, results, owned_client):
+    def run(cfg, images, owned_client):
         """Use the real generation path and optionally fail after its sink."""
         assert owned_client is client
         # The application creates diagnostics only at an explicit export setting.
         (images.parent / "diagnostic.csv").write_text("explicit export")
-        original(cfg, images, results, None)
+        original(cfg, images, None)
         if fail:
             raise OSError("injected post-write failure")
 
-    monkeypatch.setattr(app, "run_grid_experiment", run)
+    monkeypatch.setattr(app, "run_generation", run)
     if fail:
         with pytest.raises(OSError, match="injected"):
             app.main.__wrapped__(config)
@@ -352,9 +396,7 @@ def test_main_owned_client_and_cleanup(config, tmp_path, monkeypatch, fail):
     assert (exp_dir / "diagnostic.csv").exists()
 
 
-@pytest.mark.parametrize(
-    "key,value", [("batch_size", 0), ("generation_batch_size", -1), ("n_trials", 0)]
-)
+@pytest.mark.parametrize("key,value", [("generation_batch_size", -1), ("n_trials", 0)])
 def test_invalid_execution_sizes(config, key, value):
     """Reject invalid operational sizes before building any simulation graph."""
     config[key] = value
@@ -365,7 +407,7 @@ def test_invalid_execution_sizes(config, key, value):
 def test_chunk_defaults_and_explicit_zero_sources(config):
     """Use central defaults and honor an explicit zero-source scene."""
     del config["chunks"]
-    policy, _, _ = app._resolve_execution(config)
+    policy, _ = app._resolve_execution(config)
     assert policy == sim.ChunkPolicy()
     config.scenario.sources = []
     scenario, ranges = app._resolve_scenario(config, np.datetime64(config.reference_time))
@@ -378,13 +420,14 @@ def test_graph_logging_has_no_execution():
     data = xr.Dataset({"image": (("trial", "time"), da.ones((2, 4), chunks=(1, 2)))})
     tasks = []
     with Callback(pretask=lambda *args: tasks.append(args)):
-        app._log_graph("test", data)
+        storage._log_graph("test", data)
     assert tasks == []
 
 
 @pytest.mark.parametrize(
     "key,value",
     [
+        ("batch_size", 0),
         ("step_size", 0),
         ("block_size", 2),
         ("nfft", 2),
@@ -393,16 +436,13 @@ def test_graph_logging_has_no_execution():
         ("q_threshold", float("nan")),
     ],
 )
-def test_detector_settings_fail_before_geometry(
-    config, tmp_path, monkeypatch, key, value
-):
-    """Invalid estimator scalars are rejected before any sampler is resolved."""
-    config.estimate = True
+def test_detector_settings_fail_before_read(config, tmp_path, monkeypatch, key, value):
+    """Check invalid detector configs with tmp_path and monkeypatch. Returns None."""
     config[key] = value
     sampler = Mock(side_effect=AssertionError("must not resolve geometry"))
     monkeypatch.setattr(app, "_resolve_sampler", sampler)
     with pytest.raises(ValueError, match=key):
-        app.run_grid_experiment(config, tmp_path / "images", tmp_path / "results", None)
+        detector.run_estimation(config, tmp_path / "images", tmp_path / "results")
     sampler.assert_not_called()
 
 
@@ -420,9 +460,9 @@ def test_odd_fft_patch_and_unequal_spacing_remain_supported(config, caplog):
         },
         coords={"trial": [0], "time": time, "y": np.arange(5) * 2, "x": np.arange(5)},
     )
-    with caplog.at_level("WARNING", logger=app.LOGGER.name):
-        app._validate_detector_view(data, config)
-    params = app.gnss_tid.parameter.estimate_parameters_dask(
+    with caplog.at_level("WARNING", logger=detector.LOGGER.name):
+        detector._validate_detector_view(data, config)
+    params = detector.estimate_parameters_dask(
         data,
         Nfft=5,
         block_size=3,
@@ -447,7 +487,7 @@ def test_failed_completion_sink_is_not_published(config, tmp_path, monkeypatch):
 
     monkeypatch.setattr(xr.Dataset, "to_zarr", fail_status)
     with pytest.raises(OSError, match="completion sink"):
-        app.run_grid_experiment(config, tmp_path / "images", tmp_path / "results", None)
+        app.run_generation(config, tmp_path / "images", None)
     assert not (tmp_path / "images_status.zarr").exists()
     assert len(list(tmp_path.glob("images_status.zarr.pending-*"))) == 1
 
@@ -455,8 +495,8 @@ def test_failed_completion_sink_is_not_published(config, tmp_path, monkeypatch):
 def test_result_sink_failure_never_publishes_completion(config, tmp_path, monkeypatch):
     """Image success cannot hide a later estimator sink failure."""
     config.n_trials = 1
-    config.estimate = True
-    original = app._write_batch
+    app.run_generation(config, tmp_path / "images", None)
+    original = detector.write_batch
 
     def fail_results(data, path, *, first):
         """Allow image storage but fail the estimator product sink."""
@@ -464,11 +504,12 @@ def test_result_sink_failure_never_publishes_completion(config, tmp_path, monkey
             raise OSError("injected results failure")
         original(data, path, first=first)
 
-    monkeypatch.setattr(app, "_write_batch", fail_results)
+    monkeypatch.setattr(detector, "write_batch", fail_results)
     with pytest.raises(OSError, match="results failure"):
-        app.run_grid_experiment(config, tmp_path / "images", tmp_path / "results", None)
+        detector.run_estimation(config, tmp_path / "images", tmp_path / "results")
     assert (tmp_path / "images").exists()
-    assert not (tmp_path / "images_status.zarr").exists()
+    assert (tmp_path / "images_status.zarr").exists()
+    assert not (tmp_path / "results_status.zarr").exists()
 
 
 def test_cartesian_override_with_omitted_sampler_bounds(config, tmp_path):
@@ -482,7 +523,7 @@ def test_cartesian_override_with_omitted_sampler_bounds(config, tmp_path):
     del config.sampler["ylim"]
     config.image.xlim = [-10, 10]
     config.image.ylim = [-5, 5]
-    app.run_gnss_experiment(config, tmp_path / "images", tmp_path / "results", None)
+    app.run_generation(config, tmp_path / "images", None)
     with xr.open_zarr(tmp_path / "images") as images:
         np.testing.assert_allclose(images.x[[0, -1]], [-10, 10])
         np.testing.assert_allclose(images.y[[0, -1]], [-5, 5])
@@ -496,7 +537,7 @@ def test_cleanup_marker_failure_preserves_products(config, tmp_path, monkeypatch
     client = Mock(dashboard_link="test")
     monkeypatch.setattr(app.hydra.utils, "instantiate", lambda _cfg: client)
 
-    def completed(_cfg, images, _results, _client):
+    def completed(_cfg, images, _client):
         """Construct owned stand-ins for successful generation-only products."""
         images.mkdir()
         Path(str(images) + "_status.zarr").mkdir()
@@ -509,7 +550,7 @@ def test_cleanup_marker_failure_preserves_products(config, tmp_path, monkeypatch
             return
         return original(path, *args, **kwargs)
 
-    monkeypatch.setattr(app, "run_grid_experiment", completed)
+    monkeypatch.setattr(app, "run_generation", completed)
     monkeypatch.setattr(app.shutil, "rmtree", locked_status)
     with pytest.raises(OSError, match="could not remove"):
         app.main.__wrapped__(config)
@@ -542,10 +583,10 @@ def test_random_networks_replay_across_batches(config, tmp_path):
     config.image.image_maker.hres = 2
     config.image.image_maker.neighbor_radius = 5
     first, second = tmp_path / "first", tmp_path / "second"
-    app.run_gnss_experiment(config, first, tmp_path / "unused", None)
+    app.run_generation(config, first, None)
     config.generation_batch_size = 1
     config.chunks = {"geometry_epochs": 2, "obs": 11}
-    app.run_gnss_experiment(config, second, tmp_path / "unused", None)
+    app.run_generation(config, second, None)
     with xr.open_zarr(first) as a, xr.open_zarr(second) as b:
         xr.testing.assert_identical(a, b)
         for i in (1, 2):

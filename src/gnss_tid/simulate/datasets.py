@@ -50,8 +50,7 @@ def build_grid_dataset(
     Returns:
         Dataset with ``image(trial, time, y, x)`` (dTEC in TECU, cast to
         ``output_dtype``), ``density(trial, time, y, x)`` (constant), and
-        per-source truth coordinates (``lam``, ``tau``, ``dir``, ``snr``
-        single-source aliases where applicable) on ``(trial, source)``.
+        per-source truth coordinates and aliases (trial only for one source) on ``(trial, source)``.
         Attributes record the TEC convention and grid provenance.
     """
     image = field.drop_vars(
@@ -67,6 +66,13 @@ def build_grid_dataset(
         },
     )
     data = _attach_truth(data, scenario)
+    data.attrs.update(
+        sampler_type="grid",
+        scenario_reference_time=str(scenario.reference_time),
+        noise_std_tecu=field.attrs.get("noise_std_tecu", 0.0),
+    )
+    if samples.cell_area_km2 is not None:
+        data.attrs["grid_cell_area_km2"] = samples.cell_area_km2
     data["image"].attrs.update(
         {
             "units": "TECU",
@@ -99,11 +105,11 @@ def _attach_truth(data: xr.Dataset, scenario: Scenario) -> xr.Dataset:
 
     Returns:
         Dataset with per-source truth coordinates on ``(trial, source)``:
-        wave type, wavelength (km), period (minutes), phase (rad),
+        wave type, wavelength (km), period (seconds), phase (rad),
         direction (rad, planar), center (km), amplitude (TECU), envelope
-        parameters, and random-field correlation scales. Single-source scenes
-        also get ``lam``, ``tau``, ``dir`` aliases on ``trial`` for legacy
-        compatibility. Each variable's units are recorded in attrs. Numerical
+        parameters, and random-field correlation scales. Aliases lam (km),
+        tau (minutes) and dir (rad, NaN for circular waves) keep the source
+        axis for multiple sources and use only trial for a single source. Numerical
         payloads remain lazy and are selected by global trial labels; only
         eager dimension indexes and small string metadata are read eagerly.
     """
@@ -240,12 +246,17 @@ def _attach_truth(data: xr.Dataset, scenario: Scenario) -> xr.Dataset:
             coord.attrs["units"] = units[name]
         coordinates[name] = coord
 
-    if n_sources == 1:
-        coordinates["lam"] = coordinates["wavelength_km"].isel(source=0, drop=True)
-        coordinates["tau"] = coordinates["period_s"].isel(source=0, drop=True) / 60
-        coordinates["tau"].attrs["units"] = "minutes"
-        if isinstance(scenario.sources[0].wave, PlanarWave):
-            coordinates["dir"] = coordinates["direction_rad"].isel(source=0, drop=True)
+    for alias, name in (
+        ("lam", "wavelength_km"),
+        ("tau", "period_s"),
+        ("dir", "direction_rad"),
+    ):
+        values = coordinates[name]
+        coordinates[alias] = (
+            values.isel(source=0, drop=True) if n_sources == 1 else values
+        )
+    coordinates["tau"] = coordinates["tau"] / 60
+    coordinates["tau"].attrs["units"] = "minutes"
     return data.assign_coords(coordinates)
 
 
@@ -303,7 +314,9 @@ def build_gnss_dataset(
         axis (window start times), plus per-source truth coordinates. A
         wholly missing window has lazy NaN image and zero density. Spatial
         coordinates are eager maker metadata; only complete master-slot windows
-        are retained. Physical shell altitude is omitted for Cartesian samples.
+        are retained. Built-in makers also return measurement_count on the
+        same grid, before smoothing. Physical shell altitude is omitted for
+        Cartesian samples.
 
     Raises:
         ValueError: If the window or step is not a positive count.
@@ -381,9 +394,12 @@ def build_gnss_dataset(
         raise RuntimeError("GNSS image generation produced no valid windows")
     values = values.rechunk({0: trial_chunk})
     trial_values = field.get_index("trial").to_numpy()
-    images, densities = [], []
+    images, densities, counts = [], [], []
     reuse_density = callable(getattr(image_maker, "image_only", None)) and callable(
         getattr(image_maker, "get_data_density", None)
+    )
+    keep_counts = reuse_density and callable(
+        getattr(image_maker, "density_and_counts", None)
     )
     frame_shape = (field.sizes["trial"], *shape)
     frame_chunks = (values.chunks[0], (shape[0],), (shape[1],))
@@ -404,6 +420,8 @@ def build_gnss_dataset(
         if hi == lo:
             images.append(da.full(frame_shape, np.nan, chunks=frame_chunks, dtype=dtype))
             densities.append(da.zeros(frame_shape, chunks=frame_chunks, dtype=float))
+            if keep_counts:
+                counts.append(da.zeros(frame_shape, chunks=frame_chunks, dtype=np.int32))
             continue
         estimated_bytes = (hi - lo) * (16 + 8 * max(values.chunks[0])) + np.prod(
             shape
@@ -434,18 +452,23 @@ def build_gnss_dataset(
         )
         if reuse_density:
             image = result.data
-            density = xr.apply_ufunc(
+            support = xr.apply_ufunc(
                 _image_density_block,
                 xx,
                 yy,
                 input_core_dims=[["obs"], ["obs"]],
-                output_core_dims=[["y", "x"]],
+                output_core_dims=[["y", "x"]] * (2 if keep_counts else 1),
                 kwargs={"maker": image_maker, "time": epochs[start]},
                 dask="parallelized",
-                output_dtypes=[float],
+                output_dtypes=[float, np.int32] if keep_counts else [float],
                 dask_gufunc_kwargs=options["dask_gufunc_kwargs"],
-            ).data
-            density = da.broadcast_to(density, frame_shape).rechunk(frame_chunks)
+            )
+            if keep_counts:
+                support, count = support
+                counts.append(
+                    da.broadcast_to(count.data, frame_shape).rechunk(frame_chunks)
+                )
+            density = da.broadcast_to(support.data, frame_shape).rechunk(frame_chunks)
         else:
             image, density = (a.data for a in result)
         images.append(image)
@@ -465,6 +488,18 @@ def build_gnss_dataset(
     data.attrs.update(
         {name: value for name, value in field.attrs.items() if name.startswith("rng_")}
     )
+    data.attrs.update(
+        scenario_reference_time=str(scenario.reference_time),
+        noise_std_tecu=field.attrs.get("noise_std_tecu", 0.0),
+        image_window=window,
+        image_step=step,
+    )
+    if keep_counts:
+        data["measurement_count"] = (data.image.dims, da.stack(counts, axis=1))
+        data["measurement_count"].attrs.update(
+            radius_km=float(image_maker.neighbor_radius),
+            long_name="Observations inside the pixel neighborhood per image window",
+        )
     data["image"].attrs.update(
         {
             "units": "TECU",
@@ -534,9 +569,12 @@ def _image_density_block(x, y, *, maker, time):
         time: Window label for execution error context.
 
     Returns:
-        NumPy smoothed density on the complete ``(y, x)`` grid.
+        NumPy smoothed density on the complete ``(y, x)`` grid. Built-in
+        makers also return raw counts in a second array of the same shape.
     """
     try:
+        if callable(getattr(maker, "density_and_counts", None)):
+            return maker.density_and_counts(x, y, maker.neighbor_radius)
         density = maker.get_data_density(x, y, maker.neighbor_radius).data
         if isinstance(density, da.Array) or density.shape != tuple(maker.shape):
             raise ValueError(

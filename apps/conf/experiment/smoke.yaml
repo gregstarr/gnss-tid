@@ -4,9 +4,8 @@ defaults:
   - _self_
 
 n_trials: 2
-batch_size: 2
+generation_batch_size: 2
 seed: 42
-save: false
 noise:
   std_tecu: null
 

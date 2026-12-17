@@ -11,7 +11,7 @@ import xarray as xr
 from hydra import compose, initialize_config_dir
 from omegaconf import OmegaConf
 
-from apps import synthetic_exp
+from apps import estimate_synthetic, synthetic_exp
 
 
 def _compose(name, *overrides):
@@ -44,17 +44,17 @@ def smoke_cfg():
 
 
 @pytest.mark.parametrize(
-    "name,sampler,trials,batch,estimate,save",
+    "name,sampler,trials,batch",
     [
-        ("exp_config", "random_spatial", 10, 2, False, True),
-        ("exp_grid", "grid", 100, 10, True, True),
-        ("exp_grid_multi_source", "grid", 5, 3, True, False),
-        ("exp_grid_smoke", "grid", 3, 2, True, False),
-        ("exp_orbit_smoke", "orbit_gnss", 2, 2, True, False),
-        ("exp_real_gnss_smoke", "real_gnss", 2, 2, True, False),
+        ("exp_config", "random_spatial", 10, 2),
+        ("exp_grid", "grid", 100, 10),
+        ("exp_grid_multi_source", "grid", 5, 3),
+        ("exp_grid_smoke", "grid", 3, 2),
+        ("exp_orbit_smoke", "orbit_gnss", 2, 2),
+        ("exp_real_gnss_smoke", "real_gnss", 2, 2),
     ],
 )
-def test_experiment_presets(name, sampler, trials, batch, estimate, save):
+def test_experiment_presets(name, sampler, trials, batch):
     """Verify the composed settings of every shipped synthetic preset.
 
     Args:
@@ -62,8 +62,6 @@ def test_experiment_presets(name, sampler, trials, batch, estimate, save):
         sampler: Expected sampling method.
         trials: Total number of trials.
         batch: Number of trials generated per write.
-        estimate: Expected detector switch.
-        save: Whether to retain products.
 
     Returns:
         None. Checks the effective options and scenario after Hydra composition.
@@ -72,7 +70,12 @@ def test_experiment_presets(name, sampler, trials, batch, estimate, save):
     OmegaConf.resolve(cfg)
     assert cfg.sampler.type == sampler
     assert cfg.n_trials == trials
-    assert cfg.estimate is estimate and cfg.save is save
+    assert cfg.save and not {
+        "estimate",
+        "nfft",
+        "density_threshold",
+        "batch_size",
+    }.intersection(cfg)
     assert synthetic_exp._resolve_execution(cfg)[1] == batch
     assert not {"forward_model", "wave_type"}.intersection(cfg)
     assert "overwrite" not in cfg.output
@@ -87,15 +90,16 @@ def test_preset_defaults_follow_overrides():
     """
     cfg = _compose(
         "exp_real_gnss_smoke",
-        "batch_size=4",
+        "generation_batch_size=4",
         'sampler.start_time="2025-01-01T01:00:00"',
         "sampler.latitude_limits=[25,55]",
     )
     assert cfg.reference_time == cfg.sampler.time_limits[0] == "2025-01-01T01:00:00"
     assert cfg.image.latitude_limits == [25, 55]
     assert cfg.generation_batch_size == 4
-    cfg = _compose("exp_config", "estimate=true", "generation_batch_size=3")
-    assert synthetic_exp._resolve_execution(cfg)[1:] == (3, 1)
+    cfg = _compose("estimate_synthetic", "input=images.zarr", "batch_size=3")
+    assert cfg.batch_size == 3 and cfg.output is None
+    assert "scenario" not in cfg and "sampler" not in cfg
 
 
 class TestConfigResolution:
@@ -283,8 +287,8 @@ class TestConfigResolution:
         assert sampler.correlation_length_km == 300.0
         assert sampler.correlation_time_s == 900.0
 
-    def test_main_dispatches_random_spatial_to_gnss_pipeline(self, monkeypatch, tmp_path):
-        """Verify random spatial sampling bypasses the legacy grid path."""
+    def test_main_passes_sampler_to_generation(self, monkeypatch, tmp_path):
+        """Check the generation app receives the configured sampler (monkeypatch, tmp_path). Returns None."""
         called = []
 
         class FakeClient:
@@ -309,16 +313,11 @@ class TestConfigResolution:
         monkeypatch.setattr(synthetic_exp, "_reserve_output_dir", lambda *_args: tmp_path)
         monkeypatch.setattr(
             synthetic_exp,
-            "run_gnss_experiment",
-            lambda *_args: called.append("gnss"),
-        )
-        monkeypatch.setattr(
-            synthetic_exp,
-            "run_grid_experiment",
-            lambda *_args: called.append("grid"),
+            "run_generation",
+            lambda config, *_args: called.append(config.sampler.type),
         )
         synthetic_exp.main.__wrapped__(cfg)
-        assert called == ["gnss"]
+        assert called == ["random_spatial"]
 
     def test_legacy_wave_type_fallback(self, grid_cfg):
         """Verify the flat wave_type fallback builds the legacy preset."""
@@ -402,6 +401,11 @@ class TestDetectorViewValidation:
     """Preflight checks reject invalid estimator inputs."""
 
     @pytest.fixture
+    def detector_cfg(self):
+        """Return the standalone detector config with no inputs."""
+        return _compose("estimate_synthetic", "input=images.zarr")
+
+    @pytest.fixture
     def valid_data(self):
         """Build a small valid grid dataset.
 
@@ -430,27 +434,27 @@ class TestDetectorViewValidation:
             samples, field, sim.Scenario((), samples.time.values[0])
         )
 
-    def test_valid_data_passes(self, valid_data, grid_cfg):
+    def test_valid_data_passes(self, valid_data, detector_cfg):
         """Verify a well-formed dataset passes all checks."""
-        synthetic_exp._validate_detector_view(valid_data, grid_cfg)
+        estimate_synthetic._validate_detector_view(valid_data, detector_cfg)
 
-    def test_rejects_even_smooth_win(self, valid_data, grid_cfg):
+    def test_rejects_even_smooth_win(self, detector_cfg):
         """Verify an even smooth_win is rejected."""
-        cfg = OmegaConf.merge(grid_cfg, OmegaConf.create({"smooth_win": 8}))
+        cfg = OmegaConf.merge(detector_cfg, OmegaConf.create({"smooth_win": 8}))
         with pytest.raises(ValueError, match="smooth_win"):
-            synthetic_exp._validate_detector_view(valid_data, cfg)
+            estimate_synthetic._validate_detector_settings(cfg)
 
-    def test_rejects_nonregular_time(self, valid_data, grid_cfg):
+    def test_rejects_nonregular_time(self, valid_data, detector_cfg):
         """Verify a gapped time axis is rejected."""
         data = valid_data.drop_sel(time=valid_data.time.values[5])
         with pytest.raises(ValueError, match="regularly spaced"):
-            synthetic_exp._validate_detector_view(data, grid_cfg)
+            estimate_synthetic._validate_detector_view(data, detector_cfg)
 
-    def test_rejects_small_spatial_axes(self, valid_data, grid_cfg):
+    def test_rejects_small_spatial_axes(self, valid_data, detector_cfg):
         """Verify spatial axes smaller than block_size are rejected."""
-        cfg = OmegaConf.merge(grid_cfg, OmegaConf.create({"block_size": 256}))
+        cfg = OmegaConf.merge(detector_cfg, OmegaConf.create({"block_size": 256}))
         with pytest.raises(ValueError, match="block_size"):
-            synthetic_exp._validate_detector_view(valid_data, cfg)
+            estimate_synthetic._validate_detector_view(valid_data, cfg)
 
 
 class TestSafeZarrAppends:

@@ -3,9 +3,8 @@ defaults:
   - experiment: default
   - _self_
 
-# Simulate and reconstruct images. Enable estimate to also run the detector.
+# Generate images and ground truth for apps/estimate_synthetic.py.
 n_trials: 10
-estimate: false
 generation_batch_size: 2
 
 scenario:

@@ -13,11 +13,10 @@ import numpy as np
 import pandas as pd
 import xarray
 from omegaconf import ListConfig
-from zarr.codecs import BloscCodec
 
-import gnss_tid.parameter
 import gnss_tid.simulate
 from gnss_tid.simulate.physics import draw_parameter, with_spreading
+from gnss_tid.simulate.storage import publish_completion, validate_axes, write_batch
 
 if TYPE_CHECKING:
     from dask.distributed import Client
@@ -317,79 +316,6 @@ def _reserve_output_dir(root: Path, experiment_id: str) -> Path:
     return exp_dir
 
 
-def _validate_detector_settings(cfg: DictConfig) -> None:
-    """Reject unsupported detector scalars before geometry preparation.
-
-    Args:
-        cfg: Config with patch/FFT/stride sizes and smoothing/threshold settings.
-
-    Returns:
-        None. Does not build or execute numerical graphs.
-
-    Raises:
-        ValueError: If a setting is incompatible with the existing estimator.
-    """
-    smooth_win = int(cfg.get("smooth_win", 9))
-    if smooth_win <= 0 or smooth_win % 2 == 0:
-        raise ValueError("smooth_win must be positive and odd")
-    if not 0 < float(cfg.get("q_threshold", 0.95)) < 1:
-        raise ValueError("q_threshold must be in (0, 1)")
-    if int(cfg.get("density_threshold", 5)) <= 0:
-        raise ValueError("density_threshold must be positive")
-    block = int(cfg.block_size)
-    if block < 3:
-        raise ValueError("block_size must be >= 3")
-    if int(cfg.step_size) <= 0:
-        raise ValueError("step_size must be positive")
-    if int(cfg.nfft) < block:
-        raise ValueError("nfft must be >= block_size")
-
-
-def _validate_detector_view(data: xarray.Dataset, cfg: DictConfig) -> None:
-    """Preflight-validate the grid dataset for the estimator.
-
-    Args:
-        data: Dataset with ``image(trial, time, y, x)`` and ``density``.
-        cfg: Hydra config with detector settings (``block_size``,
-            ``step_size``, ``nfft``, ``smooth_win``, ``q_threshold``,
-            ``density_threshold``).
-
-    Returns:
-        None. Reads only compact dimension indexes, never image/density payloads.
-
-    Raises:
-        ValueError: If the time axis is not regularly spaced/increasing,
-            spatial axes are not uniform, spatial axes are smaller than
-            ``block_size``, ``smooth_win`` is even, or ``nfft``/``step_size``
-            settings are incompatible.
-    """
-    _validate_detector_settings(cfg)
-    time = data["time"].values
-    if time.size < 2:
-        raise ValueError("image time axis needs at least two epochs")
-    dt = np.diff(time) / np.timedelta64(1, "s")
-    if np.any(dt <= 0):
-        raise ValueError("image time axis must be strictly increasing")
-    if not np.allclose(dt, dt[0]):
-        raise ValueError("image time axis must be regularly spaced for the estimator")
-
-    for axis in ("x", "y"):
-        values = data[axis].values
-        if values.size < int(cfg.block_size):
-            raise ValueError(
-                f"{axis} axis has {values.size} pixels; needs >= block_size "
-                f"{cfg.block_size}"
-            )
-        spacing = np.diff(values)
-        if np.any(spacing <= 0) or not np.allclose(spacing, spacing[0]):
-            raise ValueError(f"{axis} axis must be uniformly increasing in km")
-
-    if not np.isclose(np.diff(data.x.values)[0], np.diff(data.y.values)[0]):
-        LOGGER.warning(
-            "unequal x/y spacing: estimator uses x spacing for both spectral axes"
-        )
-
-
 def _resolve_execution(cfg: DictConfig):
     """Resolve execution sizes and the shared chunk policy without computing.
 
@@ -397,125 +323,26 @@ def _resolve_execution(cfg: DictConfig):
         cfg: Experiment configuration; omitted chunk keys use ChunkPolicy defaults.
 
     Returns:
-        Tuple of chunk policy, positive generation size, and estimation size.
+        Tuple of chunk policy and positive generation batch size.
 
     Raises:
         ValueError: If operational sizes or image window settings are invalid.
     """
     policy = gnss_tid.simulate.ChunkPolicy(**dict(cfg.get("chunks") or {}))
-    estimation = int(cfg.get("batch_size", 1))
-    generation = int(cfg.get("generation_batch_size", estimation))
+    generation = int(cfg.get("generation_batch_size", 1))
     for name, value in (
         ("n_trials", int(cfg.n_trials)),
-        ("batch_size", estimation),
         ("generation_batch_size", generation),
         ("image.window", int((cfg.get("image") or {}).get("window", 1))),
         ("image.step", int((cfg.get("image") or {}).get("step", 1))),
     ):
         if value <= 0:
             raise ValueError(f"{name} must be positive")
-    if cfg.get("estimate", True):
-        _validate_detector_settings(cfg)
-    return policy, generation, estimation
-
-
-def _log_graph(stage: str, data: xarray.Dataset) -> None:
-    """Log lazy graph metadata without evaluating dataset payloads.
-
-    Args:
-        stage: Stage label.
-        data: Lazy dataset, including all variable dimensions and coordinates.
-
-    Returns:
-        None. Logs shapes, chunks, graph size, and largest block bytes.
-    """
-    graph = data.__dask_graph__()
-    blocks = [
-        int(np.prod([max(c) for c in var.chunks])) * var.dtype.itemsize
-        for var in data.variables.values()
-        if var.chunks and all(var.shape)
-    ]
-    LOGGER.info(
-        "%s: sizes=%s chunks=%s tasks=%d max_block_bytes=%d",
-        stage,
-        dict(data.sizes),
-        {name: var.chunks for name, var in data.variables.items() if var.chunks},
-        len(graph) if graph is not None else 0,
-        max(blocks, default=0),
-    )
-
-
-def _write_batch(data: xarray.Dataset, path: Path, *, first: bool) -> None:
-    """Execute one sequential Zarr sink with safe, batch-independent storage.
-
-    Args:
-        data: Lazy image/truth or estimator dataset. Every variable or coordinate
-            carrying ``trial`` is rechunked and stored with trial chunks of one.
-        path: Owned output Zarr store.
-        first: Whether to create the store rather than append trials.
-
-    Returns:
-        None. Returns only after the batch sink succeeds.
-    """
-    data = data.copy(deep=False).chunk({"trial": 1})
-    encoding = {}
-    for name, variable in data.variables.items():
-        # Discard inherited source-store encodings before choosing this sink's layout.
-        variable.encoding = {}
-        if first and "trial" in variable.dims:
-            encoding[name] = {
-                "chunks": tuple(
-                    1 if dim == "trial" else max(chunks)
-                    for dim, chunks in zip(
-                        variable.dims,
-                        variable.chunks or tuple((s,) for s in variable.shape),
-                        strict=True,
-                    )
-                )
-            }
-    _log_graph("sink " + path.name, data)
-    if first:
-        compressor = BloscCodec(cname="lz4", clevel=5, shuffle="shuffle")
-        for name in ("image", "density"):
-            if name in data:
-                encoding.setdefault(name, {})["compressors"] = compressor
-        data.to_zarr(
-            path,
-            mode="w",
-            encoding=encoding,
-            zarr_format=3,
-            safe_chunks=True,
-            align_chunks=True,
-        )
-    else:
-        # Trial chunks of one make every absolute append offset a safe boundary.
-        data.to_zarr(
-            path, mode="a-", append_dim="trial", safe_chunks=True, align_chunks=True
-        )
-
-
-def _validate_axes(product: xarray.Dataset, name: str, trials, schedule) -> None:
-    """Check exact trial and time coverage after reopening a product.
-
-    Args:
-        product: Image and density on (trial, time, y, x), or estimates on
-            (trial, time, py, px), with explicit trial and time coordinates.
-        name: Product label for error reporting.
-        trials: Ordered global trial labels.
-        schedule: Expected image window start timestamps.
-
-    Returns:
-        None. Raises RuntimeError for missing, duplicate or reordered labels.
-    """
-    if "trial" not in product.coords or not np.array_equal(product.trial, trials):
-        raise RuntimeError(f"incomplete run: {name} trial labels differ from config")
-    if "time" not in product.coords or not np.array_equal(product.time, schedule):
-        raise RuntimeError(f"incomplete run: {name} schedule differs from config")
+    return policy, generation
 
 
 def _validate_coverage(
     images: xarray.Dataset,
-    results: xarray.Dataset | None,
     trials: np.ndarray,
     schedule: np.ndarray,
     truth: xarray.Dataset,
@@ -524,7 +351,6 @@ def _validate_coverage(
 
     Args:
         images: Reopened image/density dataset with trial/time coordinates.
-        results: Reopened estimator dataset, or None for generation-only runs.
         trials: Configured ordered global trial labels, never derived from storage.
         schedule: Expected image epochs derived from the sampler's master schedule.
         truth: Expected compact truth coordinates, built from the original scenario
@@ -537,9 +363,7 @@ def _validate_coverage(
         RuntimeError: If any product has missing, duplicate, or reordered coverage
             or its stored source/trial truth differs from the configured scenario.
     """
-    _validate_axes(images, "images", trials, schedule)
-    if results is not None:
-        _validate_axes(results, "results", trials, schedule)
+    validate_axes(images, "images", trials, schedule)
     missing = set(truth.coords) - set(images.coords)
     if missing:
         raise RuntimeError(f"incomplete run: missing truth coordinate {min(missing)}")
@@ -693,10 +517,9 @@ def _generate_images(cfg, scenario, policy, labels, samples, image_maker):
     return data
 
 
-def _run_experiment(
+def run_generation(
     cfg: DictConfig,
     data_fn: Path,
-    output_fn: Path,
     client: Client | None,
 ) -> None:
     """Generate bounded lazy trial batches and execute sequential product sinks.
@@ -704,7 +527,6 @@ def _run_experiment(
     Args:
         cfg: Hydra config for any supported sampler.
         data_fn: Output Zarr path for the image dataset.
-        output_fn: Output Zarr path for the estimator results.
         client: Optional initialized Dask client (closed by the caller).
 
     Returns:
@@ -717,7 +539,7 @@ def _run_experiment(
     status_path = Path(str(data_fn) + "_status.zarr")
     if status_path.exists():
         raise FileExistsError(f"completed experiment already exists: {status_path}")
-    policy, generation_batch, estimation_batch = _resolve_execution(cfg)
+    policy, generation_batch = _resolve_execution(cfg)
     reference_time = pd.Timestamp(cfg.reference_time).to_datetime64()
     scenario, _ranges = _resolve_scenario(cfg, reference_time)
     sampler_type = str(cfg.sampler.type)
@@ -738,10 +560,9 @@ def _run_experiment(
             },
         )
     LOGGER.info(
-        "execution chunks=%s generation_batch=%d estimation_batch=%d",
+        "execution chunks=%s generation_batch=%d",
         policy,
         generation_batch,
-        estimation_batch,
     )
     truth = gnss_tid.simulate._attach_truth(
         xarray.Dataset(coords={"trial": trials}), scenario
@@ -792,100 +613,34 @@ def _run_experiment(
                     data = data.assign_coords(geometry_seed=("trial", seeds[labels]))
                 else:
                     data = _generate_images(cfg, scenario, policy, labels, samples, maker)
-                if start == 0 and cfg.get("estimate", True):
-                    _validate_detector_view(data, cfg)
-                _write_batch(data, data_fn, first=start == 0)
+                data.attrs["requires_completion_marker"] = True
+                write_batch(data, data_fn, first=start == 0)
                 del data
     with xarray.open_zarr(data_fn) as images:
-        _validate_coverage(images, None, trials, schedule, truth)
-        if cfg.get("estimate", True):
-            for start in range(0, len(trials), estimation_batch):
-                batch = images.isel(trial=slice(start, start + estimation_batch))
-                LOGGER.info(
-                    "estimating trials %s", trials[start : start + estimation_batch]
-                )
-                params = gnss_tid.parameter.estimate_parameters_dask(
-                    batch,
-                    Nfft=int(cfg.nfft),
-                    block_size=int(cfg.block_size),
-                    step_size=int(cfg.step_size),
-                    normalize=cfg.get("norm"),
-                    smooth_win=int(cfg.get("smooth_win", 9)),
-                    q_threshold=float(cfg.get("q_threshold", 0.95)),
-                    density_threshold=int(cfg.get("density_threshold", 5)),
-                )
-                params = gnss_tid.simulate.apply_gap_mask(
-                    params, batch, smooth_win=int(cfg.get("smooth_win", 9))
-                )
-                _write_batch(params, output_fn, first=start == 0)
-            with xarray.open_zarr(output_fn) as results:
-                _validate_axes(results, "results", trials, schedule)
-    status = {
-        "experiment_id": str((cfg.get("output") or {}).get("experiment_id") or ""),
-        "started": started,
-        "completed": datetime.now().strftime("%Y-%m-%dT%H:%M:%S"),
-        "trials": len(trials),
-    }
-    pending_status = status_path.with_name(
-        status_path.name + ".pending-" + uuid.uuid4().hex
+        _validate_coverage(images, trials, schedule, truth)
+    publish_completion(
+        data_fn,
+        started,
+        len(trials),
+        str((cfg.get("output") or {}).get("experiment_id") or ""),
+        estimated=False,
     )
-    xarray.Dataset({key: ((), value) for key, value in status.items()}).assign_attrs(
-        status="complete",
-        estimated=bool(cfg.get("estimate", True)),
-    ).to_zarr(pending_status, mode="w", zarr_format=3)
-    # Publish only a fully written marker, including when the marker sink fails.
-    pending_status.rename(status_path)
-    LOGGER.info("completed %d configured trials", len(trials))
-
-
-def run_gnss_experiment(
-    cfg: DictConfig, data_fn: Path, output_fn: Path, client: Client | None
-) -> None:
-    """Generate GNSS images with independent simulated networks per trial.
-
-    Args:
-        cfg: Real, orbit, or random-spatial experiment configuration.
-        data_fn: Owned image/density/truth Zarr destination.
-        output_fn: Owned estimator Zarr destination.
-        client: Optional caller-owned client, never closed here.
-
-    Returns:
-        None. Writes sequential batches and a verified completion product.
-    """
-    _run_experiment(cfg, data_fn, output_fn, client)
-
-
-def run_grid_experiment(
-    cfg: DictConfig, data_fn: Path, output_fn: Path, client: Client | None
-) -> None:
-    """Run shared execution with lazily chunked regular-grid coordinates.
-
-    Args:
-        cfg: Grid experiment configuration.
-        data_fn: Owned image/density/truth Zarr destination.
-        output_fn: Owned estimator Zarr destination.
-        client: Optional caller-owned client, never closed here.
-
-    Returns:
-        None. Writes sequential batches and a verified completion product.
-    """
-    _run_experiment(cfg, data_fn, output_fn, client)
+    LOGGER.info("Completed %d trials", len(trials))
 
 
 @hydra.main(config_path="conf", config_name="exp_config", version_base=None)
 def main(cfg: DictConfig):
     """Run the synthetic simulation experiment.
 
-    Grid mode (``sampler.type == grid``) uses the new pipeline with explicit
-    trials, batch-invariant seeded noise, and safe aligned Zarr writes. The
-    legacy flat ``wave_type`` fallback (no ``scenario.sources``) is retained.
+    All samplers write images and truth. Use estimate_synthetic.py separately
+    to run the detector on a saved store.
 
     Args:
         cfg: Composed Hydra experiment/client/output settings.
 
     Returns:
         None. Owns and always closes its client; successful save=false runs remove
-        only reserved images/results/status stores, retaining explicit diagnostics.
+        only reserved image and status stores, retaining explicit diagnostics.
     """
     client = None
     try:
@@ -898,21 +653,15 @@ def main(cfg: DictConfig):
         stamp = datetime.now().strftime("%Y%m%d_%H%M")
         exp_dir = _reserve_output_dir(root, f"{stamp}_{experiment_id}")
         data_fn = exp_dir / "images.zarr"
-        output_fn = exp_dir / "results.zarr"
-
-        if cfg.sampler.type == "grid":
-            run_grid_experiment(cfg, data_fn, output_fn, client)
-        else:
-            run_gnss_experiment(cfg, data_fn, output_fn, client)
-
-        LOGGER.info("FINISHED; output %s", exp_dir)
+        run_generation(cfg, data_fn, client)
+        LOGGER.info("Generated images at %s", data_fn)
 
         if cfg.get("save", True):
             return
 
         LOGGER.info("CLEANUP")
         # A completion marker must never advertise products already deleted.
-        for owned in (Path(str(data_fn) + "_status.zarr"), data_fn, output_fn):
+        for owned in (Path(str(data_fn) + "_status.zarr"), data_fn):
             if owned.exists():
                 shutil.rmtree(owned)
                 if owned.exists():
