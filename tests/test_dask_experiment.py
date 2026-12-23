@@ -263,7 +263,7 @@ def test_estimator_batch_above_internal_chunk(config, tmp_path, monkeypatch):
     _check_trial_chunks(tmp_path / "results")
 
 
-@pytest.mark.parametrize("sampler_type", ["random_spatial", "orbit_gnss", "real_gnss"])
+@pytest.mark.parametrize("sampler_type", ["random_spatial", "real_gnss"])
 @pytest.mark.parametrize("estimate", [False, True])
 def test_gnss_network_lifetime(config, tmp_path, monkeypatch, sampler_type, estimate):
     """Check independent simulated networks and fixed recorded observations.
@@ -272,7 +272,7 @@ def test_gnss_network_lifetime(config, tmp_path, monkeypatch, sampler_type, esti
         config: Tiny experiment settings.
         tmp_path: Isolated output directory.
         monkeypatch: Fixture for tracking network preparation and cleanup.
-        sampler_type: Random spatial, orbit, or recorded sampling.
+        sampler_type: Random spatial or recorded sampling.
         estimate: Whether to also run the estimator.
 
     Returns:
@@ -283,8 +283,6 @@ def test_gnss_network_lifetime(config, tmp_path, monkeypatch, sampler_type, esti
     config.sampler.mean_density = 0.1
     config.sampler.correlation_length_km = 10
     config.sampler.contrast = 0
-    config.sampler.n_rx = 8
-    config.sampler.n_sat = 24
     config.sampler.el_min = 5
     config.sampler.seed = 7
     if sampler_type != "random_spatial":
@@ -337,9 +335,6 @@ def test_gnss_network_lifetime(config, tmp_path, monkeypatch, sampler_type, esti
             assert images.geometry_seed.dims == ("trial",)
             assert len(np.unique(images.geometry_seed)) == config.n_trials
             assert "geometry_seed" not in images.attrs
-        if sampler_type == "orbit_gnss":
-            receivers = [call.args[0].rx for call in prepare.call_args_list]
-            assert all(not rx.equals(receivers[0]) for rx in receivers[1:])
         if sampler_type == "random_spatial":
             assert images.attrs["geometry"] == "cartesian"
             assert "reconstruction_height_km" not in images.attrs
@@ -521,6 +516,47 @@ def test_odd_fft_patch_and_unequal_spacing_remain_supported(config, caplog):
     )
     assert params.sizes["px"] == params.sizes["py"] == 3
     assert "unequal x/y spacing" in caplog.text
+
+
+@pytest.mark.parametrize("persistent", [False, True])
+def test_marker_rename_windows_lock(tmp_path, monkeypatch, persistent):
+    """Exercise a Windows lock on the completed marker directory.
+
+    Args:
+        tmp_path: Isolated directory for the completion marker.
+        monkeypatch: Fixture injecting access denial without holding real locks.
+        persistent: Whether the lock remains after the first retry.
+
+    Returns:
+        None. Only a successful rename may expose the final marker.
+    """
+    marker = tmp_path / "images_status.zarr"
+    rename = Path.rename
+    wait = Mock()
+
+    def locked(path, target):
+        """Rename path to target and return it, simulating a Windows lock."""
+        if target == marker and (persistent or not wait.called):
+            error = PermissionError("marker locked")
+            error.winerror = 5
+            raise error
+        return rename(path, target)
+
+    monkeypatch.setattr(Path, "rename", locked)
+    monkeypatch.setattr(storage, "sleep", wait)
+    if persistent:
+        with pytest.raises(PermissionError, match="marker locked"):
+            storage.publish_completion(
+                tmp_path / "images", "start", 1, "test", estimated=False
+            )
+        assert not marker.exists()
+        assert len(list(tmp_path.glob("images_status.zarr.pending-*"))) == 1
+    else:
+        storage.publish_completion(
+            tmp_path / "images", "start", 1, "test", estimated=False
+        )
+        wait.assert_called_once()
+        assert marker.is_dir()
 
 
 def test_failed_completion_sink_is_not_published(config, tmp_path, monkeypatch):

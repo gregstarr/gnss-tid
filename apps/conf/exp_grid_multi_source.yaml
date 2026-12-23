@@ -23,7 +23,7 @@ scenario:
         sigma_v_km: [450, 750]
         center_u_km: [0, 300]
         speed_ratio: [0.7, 1.1]
-        spreading_epsilon: [0.1, 0.3]
+        spreading_time_s: [7200, 18000]
     - wave:
         type: circular
         wavelength_km: 400

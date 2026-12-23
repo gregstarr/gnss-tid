@@ -1,0 +1,13 @@
+# @package _global_
+# Direct-grid negative control for detector false positives.
+defaults:
+  - packet
+  - _self_
+
+output:
+  experiment_id: noise_only
+noise:
+  snr_db: null
+  std_tecu: 0.02
+scenario:
+  sources: []

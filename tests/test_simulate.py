@@ -142,14 +142,14 @@ class TestPropagation:
     def test_circular_envelope_moves_outward(self):
         """Verify the circular envelope center moves outward radially."""
         wave = CircularWave(300.0, 1800.0)
-        env = GaussianEnvelope(40.0, None, speed_ratio=0.9, center_u_km=0.0)
+        env = GaussianEnvelope(40.0, 60, speed_ratio=0.9, center_u_km=0.0)
         scenario = make_scenario(wave, env)
         phase_speed = 300.0 / 1800.0
         shift = 0.9 * phase_speed * 900.0
         at_center = scenario.evaluate(
             np.array([shift]), np.array([0.0]), np.array([900.0])
         )
-        # near the moved ring the field is strong; at the origin it is weak
+        # near the moved packet the field is strong; at the origin it is weak
         at_origin = scenario.evaluate(np.array([0.0]), np.array([0.0]), np.array([900.0]))
         assert abs(at_center[0]) > abs(at_origin[0])
 
@@ -174,12 +174,12 @@ class TestSpreading:
     """Gaussian spreading follows sigma_u0*sqrt(1+(t/t_s)^2)."""
 
     def test_sigma_doubles_sqrt2_at_spreading_time(self):
-        """Verify sigma_u = sqrt(2)*sigma_u0 and prefactor 2**(-1/4) at t_s."""
+        """Verify sigma_u = sqrt(2)*sigma_u0 and prefactor 2**(-1/2) at t_s."""
         env = GaussianEnvelope(350.0, 600.0, speed_ratio=0.0, spreading_time_s=3600.0)
         u = np.array([0.0])
         v = np.array([0.0])
         amp = env.amplitude(u, v, np.array([3600.0]), 300.0 / 1800.0)
-        np.testing.assert_allclose(amp[0], 2 ** (-0.25))
+        np.testing.assert_allclose(amp[0], 2 ** (-0.5))
 
     def test_localized_planar_packet_spreads_in_both_directions(self):
         """Verify planar packets use two-dimensional spreading normalization."""
@@ -195,11 +195,9 @@ class TestSpreading:
     def test_transverse_width_spreads_for_localized_planar_packet(self):
         """Verify transverse decay weakens when planar spreading is enabled."""
         env = GaussianEnvelope(100.0, 100.0, speed_ratio=0.0, spreading_time_s=1000.0)
-        at_start = env.amplitude(
-            np.array([0.0]), np.array([300.0]), np.array([0.0]), 1.0, True
-        )
+        at_start = env.amplitude(np.array([0.0]), np.array([300.0]), np.array([0.0]), 1.0)
         at_spreading_time = env.amplitude(
-            np.array([0.0]), np.array([300.0]), np.array([1000.0]), 1.0, True
+            np.array([0.0]), np.array([300.0]), np.array([1000.0]), 1.0
         )
         assert at_spreading_time[0] > at_start[0]
 
@@ -216,7 +214,7 @@ class TestSpreading:
         wave = PlanarWave(300.0, 1800.0)
         without = make_scenario(wave, None)
         with_flat = make_scenario(
-            wave, GaussianEnvelope(1e6, None, speed_ratio=0.0, center_u_km=0.0)
+            wave, GaussianEnvelope(1e6, 1e6, speed_ratio=0.0, center_u_km=0.0)
         )
         # a flat envelope centered at u=0 with huge width is E~1 everywhere;
         # meshgrid NumPy inputs
@@ -228,23 +226,12 @@ class TestSpreading:
         )
         np.testing.assert_allclose(without.evaluate(x, y, t), with_flat.evaluate(x, y, t))
 
-    def test_one_dimensional_spreading_conserves_energy(self):
-        """Verify the sqrt prefactor conserves packet energy for 1-D spreading.
-
-        With sigma growing by sqrt(2), the prefactor sqrt(sigma0/sigma)
-        gives a peak amplitude of 2**(-1/4) and an exactly conserved
-        integral of E^2 for the longitudinal Gaussian.
-        """
-        env = GaussianEnvelope(100.0, None, speed_ratio=0.0, spreading_time_s=1000.0)
-        u = np.linspace(-800, 800, 4001)
-        v = np.zeros_like(u)
-        phase_speed = 1.0
-        e0 = env.amplitude(u, v, np.array([0.0]), phase_speed)
-        e1 = env.amplitude(u, v, np.array([1000.0]), phase_speed)
-        i0 = np.trapezoid(e0**2, u)
-        i1 = np.trapezoid(e1**2, u)
-        np.testing.assert_allclose(i1 / i0, 1.0, rtol=1e-6)
-        np.testing.assert_allclose(e1.max() / e0.max(), 2 ** (-0.25), rtol=1e-6)
+    def test_two_dimensional_spreading_conserves_energy(self):
+        """Check integrated squared gain at two epochs; no inputs or return value."""
+        env = GaussianEnvelope(100, 80, speed_ratio=0, spreading_time_s=1000)
+        u = np.linspace(-800, 800, 201)
+        energies = [np.sum(env.amplitude(u, u[:, None], t, 1) ** 2) for t in [0, 1000]]
+        np.testing.assert_allclose(*energies, rtol=1e-6)
 
 
 # ---------------------------------------------------------------------------
@@ -253,7 +240,7 @@ class TestSpreading:
 
 
 class TestRandomFieldEnvelope:
-    """Random-field envelopes are seeded, positive, and smoothly advected."""
+    """Random-field envelopes are seeded, positive, and smoothly evolving."""
 
     def test_seeded_field_is_reproducible_and_bounded(self):
         """Verify equal seeds reproduce bounded positive envelope values."""
@@ -266,30 +253,32 @@ class TestRandomFieldEnvelope:
         first = RandomFieldEnvelope(300.0, 1800.0, coverage=0.4, seed=42)
         same = RandomFieldEnvelope(300.0, 1800.0, coverage=0.4, seed=42)
         other = RandomFieldEnvelope(300.0, 1800.0, coverage=0.4, seed=7)
-        a = first.amplitude(u, v, t, phase_speed=0.2)
-        b = same.amplitude(u, v, t, phase_speed=0.2)
-        c = other.amplitude(u, v, t, phase_speed=0.2)
+        a = first.amplitude(u, v, t)
+        b = same.amplitude(u, v, t)
+        c = other.amplitude(u, v, t)
         np.testing.assert_allclose(a, b)
         assert np.all((a > 0.0) & (a < 1.0))
         assert not np.allclose(a, c)
 
-    def test_propagating_field_is_stationary_field_in_moving_frame(self):
-        """Verify propagation shifts the field along +u without changing it."""
-        phase_speed = 0.2
-        u = np.linspace(-500.0, 500.0, 21)
-        v = np.linspace(-300.0, 300.0, 21)
-        t = np.full_like(u, 900.0)
-        stationary = RandomFieldEnvelope(300.0, 2400.0, seed=3)
-        propagating = RandomFieldEnvelope(300.0, 2400.0, motion="propagating", seed=3)
-        expected = stationary.amplitude(u, v, t, phase_speed)
-        observed = propagating.amplitude(u + phase_speed * t, v, t, phase_speed)
-        np.testing.assert_allclose(observed, expected)
+    def test_cartesian_gain_is_independent_of_carrier(self):
+        """Compare the same evolving field on two carriers; no inputs or return value."""
+        env = RandomFieldEnvelope(100, 600, seed=3)
+        x, y = np.array([200, 0]), np.array([0, 200])
+        expected = env.amplitude(x, y, 60)
+        assert not np.isclose(*expected)
+        np.testing.assert_allclose(
+            expected, RandomFieldEnvelope(100, 1200, seed=3).amplitude(x, y, 120)
+        )
+        for wave in (
+            PlanarWave(300, 1800, 1.2),
+            CircularWave(250, 900, center_km=(1, 2)),
+        ):
+            _, gain = simulate.Source(wave, env, 1).phase_and_envelope(x, y, 60)
+            np.testing.assert_allclose(gain, expected)
 
     def test_scenario_evaluates_lazily_on_labeled_grid(self):
         """Verify a random envelope works through the xarray/Dask path."""
-        scenario = make_scenario(
-            envelope=RandomFieldEnvelope(300.0, 1800.0, motion="propagating", seed=4)
-        )
+        scenario = make_scenario(envelope=RandomFieldEnvelope(300.0, 1800.0, seed=4))
         x = xr.DataArray(da.from_array(np.linspace(-200, 200, 5)), dims="x")
         y = xr.DataArray(da.from_array(np.linspace(-200, 200, 4)), dims="y")
         t = xr.DataArray(da.from_array(np.array([0.0, 300.0])), dims="time")
@@ -304,8 +293,6 @@ class TestRandomFieldEnvelope:
             RandomFieldEnvelope(0.0, 1800.0)
         with pytest.raises(ValueError, match="coverage"):
             RandomFieldEnvelope(300.0, 1800.0, coverage=1.0)
-        with pytest.raises(ValueError, match="motion"):
-            RandomFieldEnvelope(300.0, 1800.0, motion="drifting")
 
 
 # ---------------------------------------------------------------------------
@@ -350,13 +337,13 @@ class TestSuperposition:
         with pytest.raises(ValueError):
             CircularWave(np.nan, 1800.0)
         with pytest.raises(ValueError):
-            GaussianEnvelope(0.0)
+            GaussianEnvelope(0.0, 100)
         with pytest.raises(ValueError):
             GaussianEnvelope(350.0, 0.0)
         with pytest.raises(ValueError):
-            GaussianEnvelope(350.0, spreading_time_s=0.0)
+            GaussianEnvelope(350.0, 100, spreading_time_s=0.0)
         with pytest.raises(ValueError):
-            GaussianEnvelope(350.0, speed_ratio=-0.1)
+            GaussianEnvelope(350.0, 100, speed_ratio=-0.1)
         with pytest.raises(ValueError):
             Source(PlanarWave(300.0, 1800.0), None, np.nan)
         with pytest.raises(ValueError):
@@ -648,34 +635,6 @@ class TestParameterSampling:
         assert field.dims == ("trial", "time", "y", "x")
         assert np.all(np.isfinite(field.compute()))
 
-    def test_spreading_epsilon_derives_per_trial_timescales(self):
-        """Verify epsilon sampling derives positive timescales per trial."""
-        base = make_scenario(
-            PlanarWave(300.0, 1800.0),
-            GaussianEnvelope(350.0, 600.0, speed_ratio=0.9),
-        )
-        scenario = simulate.sample_parameters(
-            base,
-            20,
-            1,
-            {
-                "0.wavelength_km": [150, 400],
-                "0.period_s": [900, 2700],
-                "0.spreading_epsilon": [0.1, 0.3],
-            },
-        )
-        source = scenario.sources[0]
-        envelope = source.envelope
-        assert envelope is not None
-        epsilon = envelope.sigma_u_km / (
-            envelope.speed_ratio
-            * source.wave.wavelength_km
-            / source.wave.period_s
-            * envelope.spreading_time_s
-        )
-        assert np.all(epsilon.values >= 0.1)
-        assert np.all(epsilon.values <= 0.3)
-
 
 class TestBuildGridDataset:
     """build_grid_dataset produces the canonical detector product."""
@@ -745,9 +704,7 @@ class TestBuildGridDataset:
     def test_random_field_truth_is_attached(self):
         """Verify random-field settings are retained in dataset truth coordinates."""
         scenario = make_scenario(
-            envelope=RandomFieldEnvelope(
-                300.0, 1800.0, coverage=0.4, motion="propagating", seed=9
-            )
+            envelope=RandomFieldEnvelope(300.0, 1800.0, coverage=0.4, seed=9)
         )
         samples = GridSampler(
             "2025-01-01T00:00:00",
@@ -763,7 +720,7 @@ class TestBuildGridDataset:
         assert data.correlation_length_km.item() == 300.0
         assert data.correlation_time_s.item() == 1800.0
         assert data.coverage.item() == 0.4
-        assert data.random_field_motion.item() == "propagating"
+        assert "random_field_motion" not in data.coords
         assert data.random_field_seed.item() == 9
 
     def test_smoothing_optional_default_off(self, dataset):

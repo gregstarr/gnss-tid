@@ -40,13 +40,7 @@ from .geometry import (
     master_epochs,
     prepare_geometry,
 )
-from .gnss import (
-    OrbitGNSSSampler,
-    RealGNSSSampler,
-    build_rx_metadata_from_ecef,
-    ecef_to_geodetic,
-    ray_aer,
-)
+from .gnss import RealGNSSSampler
 from .noise import NOISE_TILE_SIZE, RNG_VERSION, add_noise, noise_stream
 from .physics import (
     CircularWave,
@@ -83,7 +77,6 @@ __all__ = [
     "GaussianEnvelope",
     "GridSampler",
     "GridSamples",
-    "OrbitGNSSSampler",
     "PlanarWave",
     "PreparedGeometry",
     "RandomFieldEnvelope",
@@ -100,14 +93,11 @@ __all__ = [
     "build_gnss_dataset",
     "build_grid_dataset",
     "build_master_windows",
-    "build_rx_metadata_from_ecef",
-    "ecef_to_geodetic",
     "grid_truth",
     "join_receiver_metadata",
     "master_epochs",
     "noise_stream",
     "prepare_geometry",
-    "ray_aer",
     "sample_parameters",
     "select_scenario_trials",
 ]

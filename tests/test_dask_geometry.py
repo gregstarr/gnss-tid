@@ -17,7 +17,6 @@ from gnss_tid.coords import Local2D
 from gnss_tid.simulate import (
     ChunkPolicy,
     GridSampler,
-    OrbitGNSSSampler,
     RandomSpatialSampler,
     RealGNSSSampler,
     assign_master_slots,
@@ -97,19 +96,11 @@ def test_all_sampler_graphs_are_lazy_and_grid_axes_chunked():
         ).sample_chunked(REF, policy)
         random = random_sampler().sample_chunked(REF, chunks=policy)
         real = real_sampler().sample_chunked(REF, policy)
-        orbit = OrbitGNSSSampler(
-            n_rx=2,
-            n_sat=8,
-            seed=42,
-            start_time=REF,
-            end_time=REF + np.timedelta64(180, "s"),
-            el_min=-90,
-        ).sample_chunked(REF, real.proj, policy)
     assert not executions
     assert grid.t_seconds.data.chunks == ((2, 2),)
     assert max(grid.x.data.chunks[0]) == 3
     assert max(grid.y.data.chunks[0]) == 2
-    for geometry in (random, real, orbit):
+    for geometry in (random, real):
         assert isinstance(geometry.obs, dd.DataFrame)
         assert len(geometry.schedule) == 4
 
@@ -317,10 +308,8 @@ def test_density_tasks_evaluate_absolute_epoch_times(monkeypatch):
 
 
 def test_diagnostics_are_explicit_after_preparation(tmp_path):
-    """Lazy orbit sampling never writes CSVs; only the explicit sink does."""
-    sampler = OrbitGNSSSampler(n_rx=2, n_sat=8, seed=42, el_min=-90)
-    sampler.set_diagnostic_path(str(tmp_path / "legacy"))
-    chunked = sampler.sample_chunked(REF, Local2D.from_geodetic(40.0, -105.0, 350.0))
+    """Check explicit CSV export in tmp_path with recorded geometry; returns None."""
+    chunked = real_sampler().sample_chunked(REF)
     assert not list(tmp_path.iterdir())
     prepared = prepare_geometry(chunked)
     try:
@@ -329,7 +318,7 @@ def test_diagnostics_are_explicit_after_preparation(tmp_path):
         observations = pd.read_csv(tmp_path / "explicit_observations.csv")
         receivers = pd.read_csv(tmp_path / "explicit_receivers.csv")
         assert len(observations) == sum(prepared.partition_lengths)
-        assert len(receivers) == 2
+        assert len(receivers) == 1
     finally:
         prepared.release()
 
@@ -347,50 +336,20 @@ def test_string_source_ids_remain_unchanged():
         prepared.release()
 
 
-def test_orbit_multi_epoch_receiver_satellite_parity():
-    """Grouped orbit tasks retain numerical science and numeric pair ordering."""
-    proj = Local2D.from_geodetic(40.0, -105.0, 350.0)
-    sampler = OrbitGNSSSampler(
-        n_rx=3,
-        n_sat=12,
-        seed=42,
-        el_min=-90,
-        start_time=REF,
-        end_time=REF + np.timedelta64(180, "s"),
-    )
-    eager = sampler.sample(REF, proj).obs
-    prepared = prepare_geometry(
-        sampler.sample_chunked(REF, proj, ChunkPolicy(geometry_epochs=3, obs=11))
-    )
-    try:
-        frame = prepared.obs.compute().reset_index(drop=True)
-        pd.testing.assert_frame_equal(frame, eager)
-        for _, group in frame.groupby("master_slot"):
-            pairs = list(zip(group.rx_ordinal, group.sv_ordinal, strict=True))
-            assert pairs == sorted(pairs)
-    finally:
-        prepared.release()
-
-
 @pytest.mark.parametrize("processes", [False, True])
-@pytest.mark.parametrize("kind", ["random", "real", "orbit"])
+@pytest.mark.parametrize("kind", ["random", "real"])
 def test_geometry_distributed_serialization_and_release(processes, kind):
     """Prepared geometry works with caller-owned threaded and process clients."""
     if kind == "random":
         sampler = random_sampler()
         chunked = sampler.sample_chunked(REF)
         expected = sampler.sample(REF).obs
-    elif kind == "real":
+    else:
         sampler = real_sampler()
         chunked = sampler.sample_chunked(REF)
         expected = sampler.sample(REF).obs.sort_values(
             ["master_slot", "obs_id"], ignore_index=True
         )
-    else:
-        sampler = OrbitGNSSSampler(n_rx=2, n_sat=8, el_min=-90, seed=42)
-        proj = Local2D.from_geodetic(40.0, -105.0, 350.0)
-        chunked = sampler.sample_chunked(REF, proj)
-        expected = sampler.sample(REF, proj).obs
     with Client(
         n_workers=1, threads_per_worker=2, processes=processes, dashboard_address=None
     ) as client:
@@ -496,15 +455,3 @@ def test_decimal_grid_bounds_and_schedule():
     np.testing.assert_array_equal(
         grid.time, start + np.arange(4) * np.timedelta64(100, "ms")
     )
-
-
-def test_incomplete_orbit_schedules_are_rejected():
-    """Guard against silently replacing an incomplete schedule with one frame.
-
-    Returns:
-        None. Verifies that orbit samplers require both endpoints or neither.
-    """
-    with pytest.raises(ValueError, match="start_time and end_time"):
-        OrbitGNSSSampler(start_time=REF)
-    with pytest.raises(ValueError, match="start_time and end_time"):
-        OrbitGNSSSampler(end_time=REF)

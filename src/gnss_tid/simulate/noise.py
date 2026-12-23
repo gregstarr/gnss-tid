@@ -157,7 +157,7 @@ def noise_stream(
 
 def add_noise(
     field: xr.DataArray,
-    noise_std_tecu: float | None,
+    noise_std_tecu: float | xr.DataArray | None,
     seed: int,
     *,
     layout_shape: tuple[int, ...] | None = None,
@@ -174,8 +174,9 @@ def add_noise(
         field: Noise-free dTEC in TECU with either grid dims
             ``(trial, time, y, x)`` or GNSS dims ``(trial, obs)`` from
             :class:`AnalyticalTECForwardModel`.
-        noise_std_tecu: Absolute Gaussian standard deviation in TECU, or
-            ``None``/0 to return the field unchanged.
+        noise_std_tecu: Gaussian standard deviation in TECU, as a scalar or
+            an eager DataArray on (trial,) with the field's global trial labels.
+            ``None`` or scalar zero returns the field unchanged.
         seed: Seed for the measurement-noise random stream (separate from
             parameter-sampling and geometry streams).
         layout_shape: Full unsliced sample shape in field dimension order,
@@ -189,13 +190,29 @@ def add_noise(
 
     Returns:
         Noisy dTEC DataArray with the same dims, coords, and chunk layout
-        as ``field``.
+        as ``field``. The SD is recorded as a scalar attribute or as a
+        ``noise_std_tecu(trial)`` coordinate for trial-dependent noise.
     """
     if noise_std_tecu is None:
         return field
-    scale = _noise_scale(noise_std_tecu)
-    if scale == 0:
-        return field
+    trial_scale = None
+    if isinstance(noise_std_tecu, xr.DataArray) and noise_std_tecu.ndim:
+        if (
+            noise_std_tecu.dims != ("trial",)
+            or noise_std_tecu.chunks is not None
+            or "trial" not in noise_std_tecu.indexes
+            or "trial" not in field.indexes
+            or not noise_std_tecu.indexes["trial"].equals(field.indexes["trial"])
+        ):
+            raise ValueError("noise_std_tecu requires eager, matching trial labels")
+        trial_scale = noise_std_tecu.reset_coords(drop=True).astype(float)
+        if not np.all(np.isfinite(trial_scale.values) & (trial_scale.values >= 0)):
+            raise ValueError("noise_std_tecu must be finite and nonnegative")
+        scale = 1.0
+    else:
+        scale = _noise_scale(noise_std_tecu)
+        if scale == 0:
+            return field
     if not field.dims or field.dims[0] != "trial":
         raise ValueError("field must have a leading trial dimension")
     sample_dims = field.dims[1:]
@@ -266,13 +283,17 @@ def add_noise(
         sample_positions = checked_positions
     labels = field.get_index("trial").to_numpy()
     shape = (field.sizes["trial"], *full_shape)
-    noise = noise_stream(shape, noise_std_tecu, seed, dims=field.dims, trials=labels)
+    noise = noise_stream(shape, scale, seed, dims=field.dims, trials=labels)
     if sample_positions is not None:
         noise = noise.isel(sample_positions)
     noise = noise.assign_coords(field.coords)
     if field.chunks:
         chunks = dict(zip(field.dims, field.chunks, strict=True))
         noise = noise.chunk(chunks)
-    result = field + noise
-    result.attrs = {**field.attrs, **noise.attrs, "noise_std_tecu": scale}
+    result = field + (noise if trial_scale is None else noise * trial_scale)
+    result.attrs = {**field.attrs, **noise.attrs}
+    if trial_scale is None:
+        result.attrs["noise_std_tecu"] = scale
+    else:
+        result.coords["noise_std_tecu"] = trial_scale
     return result

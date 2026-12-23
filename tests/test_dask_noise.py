@@ -41,6 +41,33 @@ def test_noise_rng_version_fixture():
     assert actual.attrs["rng_algorithm"] == "pcg64-logical-tiles-v1"
 
 
+def test_trial_noise_preserves_draws_and_chunks():
+    """Compare labeled noise scales to separate scalar calls.
+
+    Takes no inputs and returns None. Checks lazy construction, nonconsecutive
+    trial IDs, a clean trial, and rejection of mismatched or invalid scales.
+    """
+    scales = xr.DataArray([0.15, 0.0, 0.07], coords=[("trial", [7, 1, 4])])
+    field = xr.DataArray(
+        da.ones((3, 31), chunks=(2, 10)),
+        dims=("trial", "obs"),
+        coords={"trial": scales.trial},
+    )
+    tasks = []
+    with Callback(pretask=lambda *args: tasks.append(args)):
+        noisy = sim.add_noise(field, scales, 42)
+        for bad in (scales[::-1], scales.chunk(trial=1), -scales):
+            with pytest.raises(ValueError, match="noise_std_tecu"):
+                sim.add_noise(field, bad, 42)
+    assert not tasks
+    assert noisy.chunks == field.chunks
+    assert "noise_std_tecu" not in noisy.attrs
+    np.testing.assert_array_equal(noisy.noise_std_tecu, scales)
+    for label, scale in zip(scales.trial.values, scales.values, strict=True):
+        expected = sim.add_noise(field.sel(trial=[label]), scale, 42)
+        np.testing.assert_array_equal(noisy.sel(trial=[label]), expected)
+
+
 @pytest.mark.parametrize("scale", [-1, np.nan, np.inf, -np.inf])
 def test_invalid_noise_scales_fail_before_execution(scale):
     """Reject invalid scalar scales in both public stream entry points."""

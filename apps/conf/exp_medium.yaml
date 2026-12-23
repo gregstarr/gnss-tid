@@ -1,0 +1,16 @@
+# Sagan sweep: --config-name exp_medium -m
+defaults:
+  - exp_demo
+  - override client: sagan
+  - _self_
+
+n_trials: 8
+sampler:
+  cadence_s: 60  # 41 frames over the same 40 minutes
+output:
+  root: /disk1/tid/users/starr/results/synthetic_medium
+
+hydra:
+  sweeper:
+    params:
+      demo: packet,irregular,rings,crossing,mixed_packets,packet_field,noise_only,recorded_varied

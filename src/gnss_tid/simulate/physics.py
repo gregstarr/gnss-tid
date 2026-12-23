@@ -16,26 +16,32 @@ from scipy.special import ndtri
 
 @runtime_checkable
 class Wave(Protocol):
-    """Carrier wave supplying propagation coordinates and phase."""
+    """Carrier parameters and phase at Cartesian sample positions."""
 
-    def uv(self, x, y) -> tuple:
-        """Return ``(u, v)`` propagation/transverse coordinates in km."""
+    wavelength_km: float
+    period_s: float
+    center_km: tuple[float, float]
+    direction_rad: float
+
+    def phase(self, x, y, t_seconds):
+        """Return radians for km x/y and seconds on aligned sample or grid axes."""
         ...
 
-    def phase(self, u, t_seconds) -> xr.DataArray | np.ndarray:
-        """Return carrier phase in radians at distance ``u`` (km) and time."""
-        ...
 
+def packet_axes(wave: Wave, x, y):
+    """Rotate local positions into the packet frame for either carrier.
 
-@runtime_checkable
-class Envelope(Protocol):
-    """Dimensionless amplitude multiplier evaluated in wave coordinates."""
+    Args:
+        wave: Carrier with origin in km and packet bearing in radians.
+        x: Eastward km, scalar, array or DataArray on x or obs.
+        y: Northward km on y or the matching obs coordinates.
 
-    def amplitude(
-        self, u, v, t_seconds, phase_speed: float, spread_transverse: bool = False
-    ) -> xr.DataArray | np.ndarray:
-        """Return the dimensionless envelope multiplier."""
-        ...
+    Returns:
+        Along and transverse km, preserving broadcast sample and trial labels.
+    """
+    dx, dy = x - wave.center_km[0], y - wave.center_km[1]
+    c, s = np.cos(wave.direction_rad), np.sin(wave.direction_rad)
+    return dx * c + dy * s, -dx * s + dy * c
 
 
 @dataclass(frozen=True)
@@ -70,35 +76,13 @@ class PlanarWave:
         )
         _validate_wave_origin(self)
 
-    def uv(self, x, y):
-        """Return propagation and transverse coordinates for planar geometry.
+    def phase(self, x, y, t_seconds):
+        """Return planar phase in radians for Cartesian km and elapsed seconds.
 
-        Args:
-            x: Along-x positions in km (any array-like or scalar).
-            y: Along-y positions in km.
-
-        Returns:
-            Tuple ``(u, v)`` in km where
-            ``u = (x-x0) cos(theta) + (y-y0) sin(theta)`` and
-            ``v = -(x-x0) sin(theta) + (y-y0) cos(theta)``.
+        Inputs may share obs labels or span x, y and time axes. Output retains
+        their broadcast coordinates and any parameter trial labels.
         """
-        theta = self.direction_rad
-        dx = x - self.center_km[0]
-        dy = y - self.center_km[1]
-        u = dx * np.cos(theta) + dy * np.sin(theta)
-        v = -dx * np.sin(theta) + dy * np.cos(theta)
-        return u, v
-
-    def phase(self, u, t_seconds):
-        """Return carrier phase in radians.
-
-        Args:
-            u: Along-propagation distance in km.
-            t_seconds: Time relative to the scenario epoch in seconds.
-
-        Returns:
-            Phase ``2*pi/lambda*u - 2*pi/T*t + phi0`` in radians.
-        """
+        u, _ = packet_axes(self, x, y)
         return (
             2 * np.pi / self.wavelength_km * u
             - 2 * np.pi / self.period_s * t_seconds
@@ -114,6 +98,7 @@ class CircularWave:
         wavelength_km: Carrier wavelength in km (must be positive).
         period_s: Carrier period in seconds (must be positive).
         center_km: ``(x0, y0)`` center of the circular source in km.
+        direction_rad: Gaussian packet bearing only; carrier direction is radial.
         phase_rad: Carrier phase at zero radius at ``t_seconds = 0``.
     """
 
@@ -121,6 +106,7 @@ class CircularWave:
     period_s: float
     center_km: tuple[float, float] = (0.0, 0.0)
     phase_rad: float = 0.0
+    direction_rad: float = 0.0
 
     def __post_init__(self) -> None:
         """Validate configured compact wave parameters without executing Dask.
@@ -131,34 +117,18 @@ class CircularWave:
         """
         for name in ("wavelength_km", "period_s"):
             object.__setattr__(self, name, _validate_positive(getattr(self, name), name))
+        object.__setattr__(
+            self, "direction_rad", _validate_finite(self.direction_rad, "direction_rad")
+        )
         _validate_wave_origin(self)
 
-    def uv(self, x, y):
-        """Return radial and (zero) transverse coordinates.
+    def phase(self, x, y, t_seconds):
+        """Return radial phase in radians for Cartesian km and elapsed seconds.
 
-        Args:
-            x: Along-x positions in km.
-            y: Along-y positions in km.
-
-        Returns:
-            Tuple ``(u, v)`` where ``u = hypot(x-x0, y-y0)`` is the radial
-            distance in km and ``v = 0``.
+        Inputs may share obs labels or span x, y and time axes. Output retains
+        their broadcast coordinates and any parameter trial labels.
         """
         u = np.hypot(x - self.center_km[0], y - self.center_km[1])
-        v = 0.0 * u
-        return u, v
-
-    def phase(self, u, t_seconds):
-        """Return carrier phase in radians (outward propagation).
-
-        Args:
-            u: Radial distance in km.
-            t_seconds: Time relative to the scenario epoch in seconds.
-
-        Returns:
-            Phase ``2*pi/lambda*u - 2*pi/T*t + phi0`` in radians; crests move
-            outward at ``lambda/T``.
-        """
         return (
             2 * np.pi / self.wavelength_km * u
             - 2 * np.pi / self.period_s * t_seconds
@@ -168,33 +138,16 @@ class CircularWave:
 
 @dataclass(frozen=True)
 class GaussianEnvelope:
-    """Moving, spreading Gaussian envelope in wave coordinates.
+    """Localized Cartesian packet for either carrier geometry.
 
-    The envelope center moves along +u at ``alpha * lambda / T`` (the
-    ``speed_ratio`` times the carrier phase speed) and the along-propagation
-    width spreads as ``sigma_u0 * sqrt(1 + (t/t_s)^2)``. Localized planar
-    packets also spread transversely at the same rate. The amplitude
-    prefactor approximately conserves packet energy for the active spreading
-    dimensions; this is not a full gravity-wave
-    dispersion solver (no radial geometric attenuation of expanding rings,
-    altitude-dependent propagation, neutral winds, or varying ion-neutral
-    coupling are modeled).
-
-    Attributes:
-        sigma_u_km: Initial along-propagation (or radial) standard deviation
-            in km (must be positive).
-        sigma_v_km: Transverse standard deviation in km, or ``None`` to omit
-            the transverse term (required for a full circular annulus).
-        speed_ratio: Envelope-speed / carrier-phase-speed ratio
-            (``>= 0``; 0 gives a stationary envelope).
-        center_u_km: Initial along-propagation center in km; for circular
-            waves this is the initial ring radius (``>= 0``).
-        spreading_time_s: Spreading timescale in seconds; ``None`` disables
-            spreading (constant width, unit prefactor).
+    Both positive widths are initial standard deviations in km. The center
+    starts at center_u_km along the packet bearing and moves at speed_ratio
+    times the phase speed. Optional spreading_time_s sets the time for both
+    widths to grow by sqrt(2), conserving the integral of squared gain.
     """
 
     sigma_u_km: float
-    sigma_v_km: float | None = None
+    sigma_v_km: float
     speed_ratio: float = 0.9
     center_u_km: float = 0.0
     spreading_time_s: float | None = None
@@ -209,10 +162,9 @@ class GaussianEnvelope:
         object.__setattr__(
             self, "sigma_u_km", _validate_positive(self.sigma_u_km, "sigma_u_km")
         )
-        if self.sigma_v_km is not None:
-            object.__setattr__(
-                self, "sigma_v_km", _validate_positive(self.sigma_v_km, "sigma_v_km")
-            )
+        object.__setattr__(
+            self, "sigma_v_km", _validate_positive(self.sigma_v_km, "sigma_v_km")
+        )
         object.__setattr__(
             self, "speed_ratio", _validate_nonnegative(self.speed_ratio, "speed_ratio")
         )
@@ -226,76 +178,37 @@ class GaussianEnvelope:
                 _validate_positive(self.spreading_time_s, "spreading_time_s"),
             )
 
-    def amplitude(
-        self, u, v, t_seconds, phase_speed: float, spread_transverse: bool = False
-    ):
-        """Return the dimensionless envelope multiplier.
+    def amplitude(self, u, v, t_seconds, phase_speed):
+        """Return Gaussian gain on broadcast sample and trial coordinates.
 
         Args:
-            u: Along-propagation (or radial) distance in km.
-            v: Transverse coordinate in km (ignored when ``sigma_v_km`` is
-                ``None``).
-            t_seconds: Time relative to the scenario epoch in seconds.
-            phase_speed: Carrier phase speed in km/s (``lambda/T`` of the
-                paired wave), supplied by the scenario evaluator so the
-                envelope center moves at ``speed_ratio * phase_speed``.
-            spread_transverse: Whether to spread ``sigma_v_km`` with the same
-                timescale as ``sigma_u_km``. Enabled for localized planar
-                packets; circular and unbounded-planar packets spread only
-                radially or longitudinally.
+            u: Along-packet km, scalar, array or DataArray on obs or x/y.
+            v: Transverse km on the same sample axes.
+            t_seconds: Elapsed seconds on obs or time.
+            phase_speed: Carrier speed in km/s, scalar or indexed by trial.
 
         Returns:
-            Envelope values ``E(u, v, t)`` with the same broadcast shape as
-            ``u``; unit multiplier when not spreading and centered at the
-            origin.
+            Dimensionless gain with aligned spatial, time and trial labels.
         """
         ts = self.spreading_time_s
-        if ts is None:
-            sigma_u = self.sigma_u_km
-            prefactor = 1.0
-        else:
-            spread_factor = np.sqrt(1.0 + (t_seconds / ts) ** 2)
-            sigma_u = self.sigma_u_km * spread_factor
-            prefactor = 1.0 / spread_factor
-            if not spread_transverse or self.sigma_v_km is None:
-                prefactor = np.sqrt(prefactor)
+        factor = 1.0 if ts is None else np.sqrt(1 + (t_seconds / ts) ** 2)
         center = self.center_u_km + self.speed_ratio * phase_speed * t_seconds
-        exp = -((u - center) ** 2) / (2.0 * sigma_u**2)
-        if self.sigma_v_km is not None:
-            sigma_v = (
-                self.sigma_v_km * spread_factor
-                if ts is not None and spread_transverse
-                else self.sigma_v_km
-            )
-            exp = exp - v**2 / (2.0 * sigma_v**2)
-        return prefactor * np.exp(exp)
+        distance2 = ((u - center) / self.sigma_u_km) ** 2 + (v / self.sigma_v_km) ** 2
+        return np.exp(-0.5 * distance2 / factor**2) / factor
 
 
 @dataclass(frozen=True)
 class RandomFieldEnvelope:
-    """Smooth, positive random amplitude field in wave coordinates.
+    """Smooth Cartesian gain with spatial and temporal correlation scales.
 
-    A fixed seeded set of random Fourier features approximates a Gaussian
-    random field with spatial and temporal squared-exponential correlation
-    scales. A logistic transform makes the result an envelope in ``(0, 1)``.
-    This is a standalone envelope, rather than a modulation of a Gaussian
-    packet. With ``motion='propagating'``, it advects along ``+u`` at the
-    paired wave's phase speed while evolving in that moving frame.
-
-    Attributes:
-        correlation_length_km: Spatial correlation length in km (positive).
-        correlation_time_s: Temporal correlation time in seconds (positive).
-        coverage: Approximate fraction of locations above the logistic
-            midpoint (strictly between 0 and 1).
-        motion: ``'stationary'`` or ``'propagating'``.
-        seed: Integer seed defining the reproducible Fourier-feature field.
+    Coverage approximates the fraction above half gain. The experiment derives
+    the realization seed for each source and trial before selecting batches.
     """
 
     correlation_length_km: float
     correlation_time_s: float
     coverage: float = 0.5
-    motion: str = "stationary"
-    seed: int = 0
+    seed: int | xr.DataArray = 0
 
     def __post_init__(self) -> None:
         """Validate random-field envelope parameters.
@@ -303,46 +216,27 @@ class RandomFieldEnvelope:
         Returns:
             None. Scales and coverage retain compact scalar/array shapes and
             xarray dimensions/coordinates, with lazy Dask checks retained.
-            Structural motion/seed checks run immediately.
-
-        Raises:
-            ValueError: If a correlation scale or coverage is invalid, motion
-                is unsupported, or the seed is not an integer.
         """
         for name in ("correlation_length_km", "correlation_time_s"):
             object.__setattr__(self, name, _validate_positive(getattr(self, name), name))
         object.__setattr__(
             self, "coverage", _checked_parameter(self.coverage, "coverage", "coverage")
         )
-        if self.motion not in ("stationary", "propagating"):
-            raise ValueError("motion must be 'stationary' or 'propagating'")
-        if not isinstance(self.seed, (int, np.integer)):
+        if isinstance(self.seed, xr.DataArray):
+            if self.seed.dtype.kind not in "iu" or self.seed.dims not in ((), ("trial",)):
+                raise ValueError("seed must contain integers indexed by trial")
+        elif not isinstance(self.seed, (int, np.integer)):
             raise ValueError("seed must be an integer")
 
-    def amplitude(
-        self, u, v, t_seconds, phase_speed: float, spread_transverse: bool = False
-    ):
-        """Evaluate the reproducible, smoothly evolving random envelope.
+    def amplitude(self, x, y, t_seconds):
+        """Evaluate smooth gain at global Cartesian km and elapsed seconds.
 
-        Args:
-            u: Along-propagation coordinate in km. Together with ``v``, it
-                defines the random field's spatial coordinates.
-            v: Transverse coordinate in km.
-            t_seconds: Time relative to the scenario epoch in seconds.
-            phase_speed: Paired wave phase speed in km/s; used only for
-                propagating motion.
-            spread_transverse: Unused; accepted to satisfy :class:`Envelope`.
-
-        Returns:
-            Dimensionless values in ``(0, 1)`` with the broadcast shape of
-            the inputs. It uses 96 random Fourier features and is deterministic
-            for fixed parameters and seed.
+        Inputs may share obs labels or span x, y and time axes. Output is
+        dimensionless and preserves broadcast sample and trial coordinates.
         """
-        del spread_transverse
-        moving_u = u - phase_speed * t_seconds if self.motion == "propagating" else u
         field = _smooth_random_field(
-            moving_u,
-            v,
+            x,
+            y,
             t_seconds,
             self.correlation_length_km,
             self.correlation_time_s,
@@ -350,6 +244,27 @@ class RandomFieldEnvelope:
             stream=1,
         )
         return _expit((field - ndtri(1.0 - self.coverage)) / 0.5)
+
+
+Envelope = GaussianEnvelope | RandomFieldEnvelope
+
+
+def random_field_seeds(seed: int, source: int, n_trials: int) -> xr.DataArray:
+    """Derive independent field realizations without consuming parameter draws.
+
+    Args:
+        seed: Root experiment seed.
+        source: Zero-based index in the source list.
+        n_trials: Total number of trials before batching.
+
+    Returns:
+        Unsigned 64-bit seeds on trial with global labels 0..n_trials-1.
+    """
+    root = np.random.SeedSequence(seed, spawn_key=(1, source))
+    seeds = [
+        child.generate_state(1, dtype=np.uint64)[0] for child in root.spawn(n_trials)
+    ]
+    return xr.DataArray(seeds, coords=[("trial", np.arange(n_trials))])
 
 
 # ---------------------------------------------------------------------------
@@ -400,21 +315,14 @@ class Source:
             Phase (rad) and dimensionless envelope. DataArrays retain the
             participating sample and trial coordinates. No envelope gives 1.
         """
-        u, v = self.wave.uv(x, y)
-        phase = self.wave.phase(u, t_seconds)
-        if self.envelope is not None:
-            phase_speed = self.wave.wavelength_km / self.wave.period_s
+        phase = self.wave.phase(x, y, t_seconds)
+        if isinstance(self.envelope, GaussianEnvelope):
+            u, v = packet_axes(self.wave, x, y)
             envelope = self.envelope.amplitude(
-                u,
-                v,
-                t_seconds,
-                phase_speed,
-                spread_transverse=(
-                    isinstance(self.wave, PlanarWave)
-                    and isinstance(self.envelope, GaussianEnvelope)
-                    and self.envelope.sigma_v_km is not None
-                ),
+                u, v, t_seconds, self.wave.wavelength_km / self.wave.period_s
             )
+        elif self.envelope is not None:
+            envelope = self.envelope.amplitude(x, y, t_seconds)
         else:
             envelope = 1.0
         return phase, envelope
@@ -566,7 +474,7 @@ class _TrialParameterCollector:
                 if instance is None:
                     continue
                 for name, value in vars(instance).items():
-                    if name in ("motion", "seed") or value is None:
+                    if value is None:
                         continue
                     if name == "center_km":
                         for component, coordinate in enumerate(value):
@@ -860,7 +768,7 @@ def _smooth_random_field(
     t_seconds,
     correlation_length_km,
     correlation_time_s,
-    seed: int,
+    seed: int | xr.DataArray,
     *,
     stream: int,
 ):
@@ -874,7 +782,7 @@ def _smooth_random_field(
             in km; scalar or broadcast-compatible array.
         correlation_time_s: Temporal squared-exponential correlation scale in
             seconds; scalar or broadcast-compatible array.
-        seed: Root integer seed for this random-field realization.
+        seed: Integer or compact seeds indexed by global trial labels.
         stream: Integer namespace separating independent uses of the same
             root seed (for example, envelope and sampling-density fields).
 
@@ -884,31 +792,40 @@ def _smooth_random_field(
         or independent x/y/time dimensions and optional trial labels. NumPy
         and Dask inputs retain their respective eager or lazy behavior.
     """
-    args = (x, y, t_seconds, correlation_length_km, correlation_time_s)
+    args = (x, y, t_seconds, correlation_length_km, correlation_time_s, seed)
     if any(isinstance(arg, xr.DataArray) for arg in args):
         return xr.apply_ufunc(
             _smooth_random_field,
             *args,
-            kwargs={"seed": seed, "stream": stream},
+            kwargs={"stream": stream},
             dask="allowed",
         )
     if any(isinstance(arg, da.Array) for arg in args):
         # Keep the 96-feature sum inside each numerical block. A graph of
         # individual Fourier terms creates hundreds of tasks per output block.
-        kernel = partial(_smooth_random_field, seed=seed, stream=stream)
+        kernel = partial(_smooth_random_field, stream=stream)
         return da.core.elemwise(kernel, *args, dtype=np.float64)
-    rng = np.random.default_rng(np.random.SeedSequence([seed, stream]))
+    # Draw coefficients only for compact seeds (one per trial in this block).
+    # Preserve the scalar draw order used by sampling density and saved fields.
     n_features = 96
-    spatial_frequency = rng.normal(size=(n_features, 2))
-    temporal_frequency = rng.normal(size=n_features)
-    offsets = rng.uniform(0.0, 2.0 * np.pi, size=n_features)
+    features = []
+    for value in np.asarray(seed).flat:
+        rng = np.random.default_rng(np.random.SeedSequence([int(value), stream]))
+        features.append(
+            np.column_stack(
+                (
+                    rng.normal(size=(n_features, 2)),
+                    rng.normal(size=n_features),
+                    rng.uniform(0, 2 * np.pi, size=n_features),
+                )
+            )
+        )
+    coefficients = np.asarray(features).reshape((*np.shape(seed), n_features, 4))
     field = 0.0 * (x + y + t_seconds)
-    for k, omega, offset in zip(
-        spatial_frequency, temporal_frequency, offsets, strict=True
-    ):
+    for kx, ky, omega, offset in np.moveaxis(coefficients, (-2, -1), (0, 1)):
         field = field + np.cos(
-            k[0] * x / correlation_length_km
-            + k[1] * y / correlation_length_km
+            kx * x / correlation_length_km
+            + ky * y / correlation_length_km
             + omega * t_seconds / correlation_time_s
             + offset
         )
@@ -935,8 +852,7 @@ def sample_parameters(
             geometry and noise streams).
         ranges: Mapping of ``"{source_index}.{field}"`` keys to
             ``[min, max]`` pairs, e.g. ``{"0.wavelength_km": [150, 400]}``.
-            ``spreading_epsilon`` is a derived envelope parameter: it is
-            sampled directly and converted to ``spreading_time_s`` per trial.
+            Random field seeds are always derived by source and trial.
 
     Returns:
         A new :class:`Scenario` with trial-indexed parameters where
@@ -956,6 +872,13 @@ def sample_parameters(
             for key, value in ranges.items()
             if key.split(".", 1)[0] == str(i)
         }
+        if isinstance(source.envelope, RandomFieldEnvelope):
+            source = dataclasses.replace(
+                source,
+                envelope=dataclasses.replace(
+                    source.envelope, seed=random_field_seeds(seed, i, n_trials)
+                ),
+            )
         new_sources.append(_sample_source(source, source_ranges, n_trials, rng))
     unknown = [
         k for k in ranges if not 0 <= int(k.split(".", 1)[0]) < len(scenario.sources)
@@ -991,13 +914,12 @@ def _sample_source(
     wave_fields = {}
     env_fields = {}
     amp_range = ranges.get("amplitude_tecu")
-    epsilon_range = ranges.get("spreading_epsilon")
     for name, value in ranges.items():
-        if name in ("amplitude_tecu", "spreading_epsilon"):
+        if name == "amplitude_tecu":
             continue
         if hasattr(wave, name):
             wave_fields[name] = value
-        elif envelope is not None and hasattr(envelope, name):
+        elif name != "seed" and envelope is not None and hasattr(envelope, name):
             env_fields[name] = value
         else:
             raise ValueError(f"unknown parameter '{name}' for source wave/envelope")
@@ -1020,9 +942,6 @@ def _sample_source(
         if envelope is not None
         else None
     )
-    if epsilon_range is not None:
-        epsilon = draw_parameter(epsilon_range, n_trials, rng)
-        new_envelope = with_spreading(new_wave, new_envelope, epsilon)
     new_amplitude = (
         draw_parameter(amp_range, n_trials, rng)
         if amp_range is not None
@@ -1046,27 +965,4 @@ def draw_parameter(pair, n_trials: int, rng: np.random.Generator) -> xr.DataArra
         raise ValueError(f"invalid [min, max] range: {pair}")
     return xr.DataArray(
         rng.uniform(*pair, size=n_trials), coords=[("trial", np.arange(n_trials))]
-    )
-
-
-def with_spreading(wave: Wave, envelope: Envelope | None, epsilon) -> GaussianEnvelope:
-    """Convert a dimensionless spreading ratio to the Gaussian time scale.
-
-    Args:
-        wave: Carrier supplying wavelength in km and period in seconds.
-        envelope: Gaussian packet with no explicit spreading time.
-        epsilon: Positive scalar or DataArray on (trial,) with global trial labels.
-
-    Returns:
-        Gaussian envelope with scalar or trial-indexed spreading_time_s in seconds.
-    """
-    if not isinstance(envelope, GaussianEnvelope):
-        raise ValueError("spreading_epsilon requires a Gaussian envelope")
-    if envelope.spreading_time_s is not None:
-        raise ValueError("spreading_epsilon and spreading_time_s cannot both be set")
-    epsilon = _validate_positive(epsilon, "spreading_epsilon")
-    ratio = _validate_positive(envelope.speed_ratio, "speed_ratio")
-    speed = wave.wavelength_km / wave.period_s
-    return dataclasses.replace(
-        envelope, spreading_time_s=envelope.sigma_u_km / (epsilon * ratio * speed)
     )

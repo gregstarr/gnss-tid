@@ -1,0 +1,44 @@
+# @package _global_
+# Staggered eastbound circular and northbound planar packets. Their paths
+# cross inside the grid, with enough width and timing variation for near misses.
+output:
+  experiment_id: mixed_packets
+sampler:
+  type: grid
+  xlim: [-600, 600]
+  ylim: [-600, 600]
+  hres: 20
+scenario:
+  sources:
+    - wave:
+        type: circular
+        center_x_km: [-510, -360]
+        center_y_km: [-180, -20]
+        direction_deg: [-10, 25]
+        wavelength_km: [180, 260]
+        period_min: [16, 23]
+        phase_rad: [-3.14159265, 3.14159265]
+        amplitude_tecu: [0.14, 0.30]
+      envelope:
+        type: gaussian
+        sigma_u_km: [70, 115]
+        sigma_v_km: [120, 175]
+        center_u_km: [75, 145]
+        speed_ratio: [0.68, 0.95]
+        spreading_time_s: [3600, 6300]
+    - wave:
+        type: planar
+        center_x_km: [-160, 40]
+        center_y_km: [-350, -210]
+        direction_deg: [62, 115]
+        wavelength_km: [160, 240]
+        period_min: [14, 23]
+        phase_rad: [-3.14159265, 3.14159265]
+        amplitude_tecu: [0.12, 0.28]
+      envelope:
+        type: gaussian
+        sigma_u_km: [80, 125]
+        sigma_v_km: [100, 155]
+        center_u_km: [-75, 35]
+        speed_ratio: [0.68, 0.95]
+        spreading_time_s: [3600, 6300]

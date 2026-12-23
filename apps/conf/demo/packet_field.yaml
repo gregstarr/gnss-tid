@@ -1,0 +1,22 @@
+# @package _global_
+# Direct-grid planar carrier with a smoothly changing, patchy envelope.
+defaults:
+  - packet
+  - _self_
+
+output:
+  experiment_id: packet_field
+scenario:
+  sources:
+    - wave:
+        type: planar
+        wavelength_km: [130, 340]
+        period_min: [14, 32]
+        direction_deg: [0, 360]
+        phase_rad: [-3.14159265, 3.14159265]
+        amplitude_tecu: [0.08, 0.35]
+      envelope:
+        type: random_field
+        correlation_length_km: [100, 300]
+        correlation_time_s: [420, 1200]
+        coverage: [0.25, 0.75]

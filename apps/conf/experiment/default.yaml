@@ -15,6 +15,7 @@ reference_time: ${sampler.start_time}
 
 noise:
   std_tecu: 0.02
+  snr_db: null  # Set [low, high] and clear std_tecu to sample SNR per trial.
 
 output:
   root: ./results

@@ -9,10 +9,13 @@ the height that maximises spectral power, and fits a circular-wavefront source
 
 ## Synthetic experiments
 
-### Five small examples and an interactive viewer
+### Four small examples and an interactive viewer
 
-Run all five examples or choose a single case. Each case generates two
-trials with 21 frames, two minutes apart. The suite uses simulated data only.
+Run all four examples or choose a single case. Each case generates six
+trials with 21 frames, two minutes apart. Each trial draws a target SNR
+uniformly from 0 to 25 dB for source 0 at unit envelope gain. Trials also vary
+wavelength, period, amplitude and initial phase.
+The suite uses simulated data only.
 
 ```sh
 uv run python apps/synthetic_exp.py -m --config-name exp_demo output.root=./results/demo
@@ -21,33 +24,86 @@ uv run python apps/synthetic_exp.py --config-name exp_demo demo=rings
 
 | Case | What to look for |
 | --- | --- |
-| `packet` | A clean Gaussian wave packet moves and broadens in both directions. |
-| `irregular` | The same packet and trial parameters, with clustered samples, noise and RBF interpolation. Compare against `packet` at the same trial and time. |
-| `rings` | An off-center circular wave expands inside a spreading annulus. |
-| `crossing` | Two planar waves overlap. Source 0 carries a moving random envelope. |
-| `orbit` | A fixed wave is reconstructed on two moving receiver–satellite sampling geometries. |
+| `packet` | A Gaussian wave packet moves and broadens on a directly sampled grid with measurement noise. |
+| `irregular` | The same packet and noise SD, with clustered samples and RBF interpolation. Compare against `packet` at the same trial and time. |
+| `rings` | An elliptical packet starts 0–600 km from the wave origin, uniformly sampled along a random bearing. Distant packets may leave the grid. |
+| `crossing` | Two planar waves overlap. A smoothly evolving random field modulates source 0. |
+
+An optional fifth case uses recorded GNSS positions from 2015-03-25, 23:15–23:55 UTC.
+It matches `packet` by trial and elapsed time, with synthetic dTEC on a 350 km shell
+and the same 12-neighbor RBF interpolation as `irregular`. Run separately on Sagan:
+
+```sh
+uv run python apps/synthetic_exp.py --config-name exp_demo demo=recorded client=sagan output.root=/disk1/tid/users/starr/results/synthetic_random_snr_20261221
+```
+
+`noise.snr_db=[0,25]` sets the sampling bounds in dB. The experiment seed and
+global trial ID determine the draw. Runs with the same seed and bounds share
+targets by trial, even when their wave parameters or batch sizes differ. Before
+interpolation, each trial uses Gaussian noise with standard deviation
+`abs(amplitude_tecu[0]) / sqrt(2) * 10**(-target_snr_db / 20)` in TECU.
+The store records `target_snr_db` and `noise_std_tecu` on `trial`.
+
+- Sample SNR on any preset with a reference wave: `noise.std_tecu=null noise.snr_db=[0,25]`.
+- Use fixed noise: `noise.snr_db=null noise.std_tecu=0.015`. Use zero for a clean grid.
+
+### Medium suite on Sagan
+
+`exp_medium` runs 8 trials per case with 41 frames at one-minute cadence over
+40 minutes. The sweep uses `client=sagan` and saves to
+`/disk1/tid/users/starr/results/synthetic_medium`:
+
+```sh
+uv run python apps/synthetic_exp.py --config-name exp_medium -m
+```
+
+It includes `packet`, `irregular`, `crossing`, and one `rings` case spanning
+both near and far starting offsets (0–600 km). `mixed_packets` puts a circular
+Gaussian packet and a planar Gaussian packet on intersecting paths.
+`packet_field` is a single planar wave with an evolving random-field envelope
+on a direct grid. `noise_only` is a 0.02 TECU Gaussian-noise control for false
+positives. The `recorded_varied` case keeps the 2015-03-25 GNSS window and
+varies the packet origins and headings across the recorded footprint. Use
+`demo=<case>` without `-m` to run just one case.
+
+### Viewing the runs
 
 Each run saves `debug.png` beside `images.zarr`. The first, middle and
 last frames of trial 0 share a color scale. Set `debug_plot=false` to skip it.
 The suite keeps the resolved Hydra run settings and logs under
 `<output.root>/hydra/`.
 
-The [notebook dashboard](synthetic_dashboard.ipynb) uses HoloViews with
-the Bokeh backend and Panel controls. Run `uv sync --locked` to install the
-project's development dependencies. Open the notebook in JupyterLab or
-VS Code with Jupyter support, select the project's `.venv` kernel and
-**Run All**. Keep the kernel running while you explore.
+Run `uv sync --locked` to install the dashboard dependencies. To use the
+dashboard in a browser without Jupyter, run this from the repository root:
+
+```sh
+uv run python apps/synthetic_dashboard.py
+```
+
+Open <http://127.0.0.1:5006/> and keep the terminal running. Press Ctrl+C
+to stop the local server. You can pass a results path as the first argument
+and use `--port` to change the port.
+
+To use the same viewer in [JupyterLab or VS Code](synthetic_dashboard.ipynb),
+select the project's `.venv` kernel and **Run All**. Restart the kernel
+before rerunning after a code change. Keep it running while you explore.
 
 The dashboard finds completed runs under `/disk1/tid/users/starr/results`
-on Sagan or `./results` locally. Set `DATA` to a suite directory, a run
+on Sagan or `./results` locally. Set the path (`DATA` in the notebook) to a suite directory, a run
 directory or an `images.zarr` path to narrow the list. Keep the adjacent
 `images.zarr_status.zarr` when copying data.
 
-Choose a **Run**, **Trial** and **Source**. Use the **Frame** player to
-step through time or play the sequence. The readout tracks the selected
-source's parameters, position and width. Hover to read pixel values, then
+Below the maps, choose a **Run**, **Trial** and **Source**. Use the **Frame** player to
+step through time or play the sequence. The readout lists every source and the
+sampling details. The truth map marks the selected wave's origin and its current
+one-sigma Gaussian envelope. All three dTEC maps use the output image's TECU
+scale. Hover to read pixel values, then
 zoom or pan in one map to compare the same area across the saved dTEC,
-analytical truth, difference, isolated source, envelope and sample coverage.
+analytical truth, isolated source, envelope, local SNR and sample coverage.
+The **Local SNR** map shows the selected source's cycle-mean power relative to
+measurement noise before interpolation, using a fixed −30 to +30 dB color
+scale. The readout shows the peak on the current grid and the RMS difference
+between the output and analytical truth.
 
 ### Generation and estimation
 
@@ -75,12 +131,7 @@ The [default experiment](apps/conf/exp_config.yaml) reconstructs ten trials
 from irregular observations of a moving wave packet.
 
 Each `random_spatial` trial samples a new evolving density field and point
-locations. Each `orbit_gnss` trial generates a new network, except for explicitly
-supplied receiver or satellite coordinates. Generated satellites follow
-circular GPS-like orbits at 26,560 km from Earth's center, inclined 55°.
-They orbit twice per sidereal day (about 11 h 58 min per orbit) while Earth
-rotates beneath them. Explicit satellite positions stay fixed in the
-Earth-fixed frame. Grid and recorded GNSS runs use the input coordinates.
+locations. `grid` and `real_gnss` runs reuse their input coordinates across trials.
 The experiment `seed` controls wave parameters, noise
 and simulated geometry. Each global trial number selects a separate NumPy
 SeedSequence child for its geometry. The resulting `geometry_seed(trial)`
@@ -101,12 +152,37 @@ include `_trial_<number>`.
 noise and output defaults. [Estimator settings](apps/conf/estimate_synthetic.yaml)
 control patch size, FFT, stride, smoothing and thresholds. Use
 `--config-name exp_grid` for direct
-grid sampling or `exp_grid_multi_source` for two sources. The three smaller
-presets (`exp_grid_smoke`, `exp_orbit_smoke`, `exp_real_gnss_smoke`) inherit
+grid sampling or `exp_grid_multi_source` for two sources. The smaller
+presets (`exp_grid_smoke`, `exp_real_gnss_smoke`) inherit
 [a fixed wave](apps/conf/experiment/smoke.yaml). The recorded GNSS preset
 requires `sampler.files`. All presets retain images by default. Use
-`save=false` only for disposable generation checks. To reproduce the former
-orbit smoke detector settings, pass `density_threshold=2` to the estimator.
+`save=false` only for disposable generation checks.
+
+### Wave and envelope settings
+
+Each `scenario.sources` entry specifies a `wave` of type `planar` or `circular`.
+Omit `envelope` for uniform amplitude. Both carriers use the same two envelopes:
+
+- `gaussian` requires positive `sigma_u_km` and `sigma_v_km`. The packet starts
+  `center_u_km` from the wave origin along `wave.direction_deg` (default 0°, +x,
+  counterclockwise) and moves at `speed_ratio` times the carrier speed. For a
+  planar wave this bearing also sets the propagation direction. For a circular
+  wave it orients the packet only; crests propagate radially. The store records
+  the packet bearing separately as `packet_direction_rad`. Omit `spreading_time_s`
+  for fixed widths. At that elapsed time both widths have grown by √2 and peak
+  gain has fallen by the same factor.
+- `random_field` varies smoothly in Cartesian space and time. Set patch size
+  with `correlation_length_km` and persistence with `correlation_time_s`.
+  `coverage` controls the approximate fraction above half gain. The generator
+  derives `random_field_seed(trial, source)` from the experiment seed, source
+  index and global trial ID, independently of the sampler and batch size.
+
+Historical stores retain their original envelope equations in `grid_truth`.
+For new runs, migrate flat `wave_type` to `scenario.sources`, use `circular`
+for radial waves and remove random-field `motion` and `seed`. To convert a
+fixed positive `spreading_epsilon` for a moving packet, set `spreading_time_s`
+to `sigma_u_km * period_s / (spreading_epsilon * speed_ratio * wavelength_km)`.
+With varying wave parameters, a fixed time range changes the spreading distribution.
 
 ### Ground truth at every pixel
 
@@ -186,11 +262,6 @@ Errors are the mean of each trial's median absolute error over finite estimates
 in the nine spatial patches and 40 interior epochs. About 87% of period
 estimates were finite in both cases. Recheck the trade-off for other sampling
 densities, image extents or wave populations.
-
-The Gaussian envelope accepts either `spreading_time_s` or a positive
-`spreading_epsilon`. A fixed epsilon now derives the spreading time using
-each trial's wave speed, packet speed ratio and longitudinal width. Earlier
-versions silently ignored fixed epsilon values. Omit both to disable spreading.
 
 ### Simulation code
 

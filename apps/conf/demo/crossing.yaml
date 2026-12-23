@@ -1,5 +1,5 @@
 # @package _global_
-# A drifting random envelope intersects a second, unbounded carrier.
+# A smoothly evolving random field modulates one of two crossing waves.
 output:
   experiment_id: crossing
 sampler:
@@ -7,26 +7,24 @@ sampler:
   xlim: [-600, 600]
   ylim: [-600, 600]
   hres: 20
-noise:
-  std_tecu: 0.01
 scenario:
   sources:
     - wave:
         type: planar
-        wavelength_km: 220
-        period_min: 18
-        direction_deg: 25
-        amplitude_tecu: 0.2
+        wavelength_km: [140, 290]
+        period_min: [13, 28]
+        direction_deg: [-30, 35]
+        phase_rad: [-3.14159265, 3.14159265]
+        amplitude_tecu: [0.14, 0.32]
       envelope:
         type: random_field
-        motion: propagating
-        correlation_length_km: 180
-        correlation_time_s: 900
-        coverage: [0.4, 0.65]
-        seed: 73
+        correlation_length_km: [90, 280]
+        correlation_time_s: [400, 1500]
+        coverage: [0.3, 0.8]
     - wave:
         type: planar
-        wavelength_km: 320
-        period_min: 24
-        direction_deg: [100, 135]
-        amplitude_tecu: 0.1
+        wavelength_km: [180, 410]
+        period_min: [15, 32]
+        direction_deg: [70, 115]
+        phase_rad: [-3.14159265, 3.14159265]
+        amplitude_tecu: [0.07, 0.18]

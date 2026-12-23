@@ -1,5 +1,5 @@
 # @package _global_
-# A radially spreading annulus from an off-centre source.
+# Curved fronts inside an outward-moving elliptical packet.
 output:
   experiment_id: rings
 sampler:
@@ -11,14 +11,17 @@ scenario:
   sources:
     - wave:
         type: circular
-        center_x_km: -125
-        center_y_km: 80
-        wavelength_km: [165, 210]
-        period_min: 16
-        amplitude_tecu: 0.2
+        direction_deg: [0, 360]
+        center_x_km: [-250, 250]
+        center_y_km: [-250, 250]
+        wavelength_km: [135, 240]
+        period_min: [15, 24]
+        phase_rad: [-3.14159265, 3.14159265]
+        amplitude_tecu: [0.1, 0.35]
       envelope:
         type: gaussian
-        sigma_u_km: 90
-        center_u_km: 110
-        speed_ratio: 0.9
-        spreading_time_s: 1600
+        sigma_u_km: [55, 115]
+        sigma_v_km: [120, 240]
+        center_u_km: [0, 600]  # uniform initial distance along the packet bearing
+        speed_ratio: [0.55, 0.9]
+        spreading_time_s: [1800, 4200]

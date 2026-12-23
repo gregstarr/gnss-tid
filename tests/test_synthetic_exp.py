@@ -50,7 +50,6 @@ def smoke_cfg():
         ("exp_grid", "grid", 100, 10),
         ("exp_grid_multi_source", "grid", 5, 3),
         ("exp_grid_smoke", "grid", 3, 2),
-        ("exp_orbit_smoke", "orbit_gnss", 2, 2),
         ("exp_real_gnss_smoke", "real_gnss", 2, 2),
     ],
 )
@@ -81,6 +80,170 @@ def test_experiment_presets(name, sampler, trials, batch):
     assert "overwrite" not in cfg.output
     scenario, _ = synthetic_exp._resolve_scenario(cfg, np.datetime64(cfg.reference_time))
     assert len(scenario.sources) == (2 if name == "exp_grid_multi_source" else 1)
+
+
+def test_demo_variety_and_pairing():
+    """Verify varied carriers and identical paired wave draws.
+
+    Takes no inputs and returns None. Includes the optional recorded geometry.
+    """
+    import gnss_tid.simulate as sim
+
+    scenes = {}
+    for case in ("packet", "irregular", "recorded", "rings", "rings_varied", "crossing"):
+        cfg = _compose("exp_demo", f"demo={case}")
+        if case.startswith("rings"):
+            assert list(cfg.scenario.sources[0].envelope.center_u_km) == [0, 600]
+        if case == "recorded":
+            assert cfg.sampler.type == "real_gnss"
+            assert cfg.reference_time == "2015-03-25T23:15:00"
+        scene, _ = synthetic_exp._resolve_scenario(cfg, np.datetime64(cfg.reference_time))
+        for source in scene.sources:
+            wave = source.wave
+            if case == "rings_varied":
+                assert source.amplitude_tecu == 0.2
+            else:
+                assert np.unique(source.amplitude_tecu).size == cfg.n_trials, case
+            for values in (
+                wave.wavelength_km,
+                wave.period_s,
+                wave.phase_rad,
+            ):
+                assert np.unique(values).size == cfg.n_trials, case
+        truth = sim._attach_truth(
+            xr.Dataset(coords={"trial": np.arange(cfg.n_trials)}), scene
+        )
+        noise = synthetic_exp._sample_noise(cfg, truth)
+        targets = noise.target_snr_db.values
+        assert np.all((targets >= 0) & (targets < 25))
+        assert np.unique(targets).size == cfg.n_trials
+        assert not np.allclose(np.diff(targets), np.diff(targets)[0])
+        scenes[case] = truth.assign_coords(noise.coords)
+    xr.testing.assert_identical(scenes["packet"], scenes["irregular"])
+    xr.testing.assert_identical(scenes["packet"], scenes["recorded"])
+
+
+def test_medium_packets_overlap_on_grid():
+    """Check the medium schedule and sustained one-sigma overlap for its seed.
+
+    Takes no inputs and returns None. Overlap must cover at least 10 pixels
+    in each of three consecutive frames in more than half the trials.
+    """
+    from gnss_tid.simulate import CircularWave, PlanarWave
+
+    cfg = _compose("exp_medium", "demo=mixed_packets")
+    start = np.datetime64(cfg.reference_time)
+    scenario, _ = synthetic_exp._resolve_scenario(cfg, start)
+    grid = synthetic_exp._resolve_sampler(cfg).sample(start)
+    assert grid.time.size == 41 and cfg.n_trials == 8
+    assert isinstance(scenario.sources[0].wave, CircularWave)
+    assert isinstance(scenario.sources[1].wave, PlanarWave)
+    inside = []
+    for src in scenario.sources:
+        _, gain = src.phase_and_envelope(grid.x, grid.y, grid.t_seconds)
+        spreading = np.hypot(1, grid.t_seconds / src.envelope.spreading_time_s)
+        inside.append(gain * spreading >= np.exp(-0.5))
+    overlap = (inside[0] & inside[1]).sum(("y", "x")).transpose("trial", "time")
+    hit = overlap.values >= 10
+    sustained = (hit[:, :-2] & hit[:, 1:-1] & hit[:, 2:]).any(axis=1)
+    assert sustained.sum() > cfg.n_trials / 2
+
+
+def test_snr_draws_follow_seed_and_global_trial():
+    """Check sampling bounds, reproducibility, order and seed dependence.
+
+    Takes no inputs and returns None. Uses a negative-to-positive dB range.
+    """
+    cfg = _compose("exp_grid", "noise.std_tecu=null", "noise.snr_db=[-5,10]")
+    truth = xr.Dataset(
+        coords={
+            "trial": np.arange(6),
+            "source": [0],
+            "amplitude_tecu": (("trial", "source"), np.ones((6, 1))),
+        }
+    )
+    noise = synthetic_exp._sample_noise(cfg, truth)
+    targets = noise.target_snr_db.values
+    assert np.all((targets >= -5) & (targets < 10))
+    xr.testing.assert_identical(
+        synthetic_exp._sample_noise(cfg, truth.sel(trial=[5, 1])),
+        noise.sel(trial=[5, 1]),
+    )
+    cfg.seed += 1
+    assert not np.array_equal(
+        targets, synthetic_exp._sample_noise(cfg, truth).target_snr_db
+    )
+
+
+def test_snr_draws_batch_invariance():
+    """Check noise injection and SNR truth for nonconsecutive trial IDs.
+
+    Takes no inputs and returns None. Compares a combined batch to a single trial.
+    """
+    import gnss_tid.simulate as sim
+
+    cfg = _compose("exp_demo", "demo=packet")
+    epoch = np.datetime64(cfg.reference_time)
+    scene, _ = synthetic_exp._resolve_scenario(cfg, epoch)
+    truth = sim._attach_truth(
+        xr.Dataset(coords={"trial": np.arange(cfg.n_trials)}), scene
+    )
+    noise = synthetic_exp._sample_noise(cfg, truth)
+    policy, _ = synthetic_exp._resolve_execution(cfg)
+    samples = sim.GridSampler(
+        epoch, epoch + np.timedelta64(60, "s"), 60, (-300, 300), (-300, 300), 10
+    ).sample(epoch)
+    both, single = [
+        synthetic_exp._generate_images(
+            cfg, scene, policy, np.array(ids), samples, None, noise
+        ).compute()
+        for ids in ([1, 5], [5])
+    ]
+    xr.testing.assert_identical(both.sel(trial=[5]), single)
+    grid = sim.grid_truth(both).compute()
+    np.testing.assert_allclose(
+        (both.image - grid.clean_dtec).std(("time", "y", "x")),
+        both.noise_std_tecu,
+        rtol=0.05,
+    )
+    np.testing.assert_allclose(
+        grid.snr_db, both.target_snr_db + 20 * np.log10(grid.envelope)
+    )
+    cfg.noise.std_tecu = 0.1
+    with pytest.raises(ValueError, match="only one"):
+        synthetic_exp._sample_noise(cfg, truth)
+
+
+def test_irregular_snr_roundtrip(tmp_path):
+    """Check sampled SNR on reconstructed images after a short final batch.
+
+    Args:
+        tmp_path: Temporary directory for the generated Zarr store and marker.
+
+    Returns:
+        None. Checks per-trial noise metadata and the reference source power.
+    """
+    cfg = _compose(
+        "exp_demo",
+        "demo=irregular",
+        "n_trials=3",
+        "generation_batch_size=2",
+        "sampler.xlim=[-160,160]",
+        "sampler.ylim=[-160,160]",
+        "sampler.end_time=2025-01-01T00:00:00",
+        "debug_plot=false",
+    )
+    path = tmp_path / "images.zarr"
+    synthetic_exp.run_generation(cfg, path, None)
+    with xr.open_zarr(path) as images:
+        assert images.noise_std_tecu.dims == images.target_snr_db.dims == ("trial",)
+        assert "noise_std_tecu" not in images.attrs
+        assert "noise_std_tecu" not in images.image.attrs
+        assert np.unique(images.target_snr_db).size == 3
+        rms = abs(images.amplitude_tecu.sel(source=0)) / np.sqrt(2)
+        np.testing.assert_allclose(
+            20 * np.log10(rms / images.noise_std_tecu), images.target_snr_db
+        )
 
 
 def test_preset_defaults_follow_overrides():
@@ -128,6 +291,7 @@ class TestConfigResolution:
             "sigma_v_km": (450, 750),
             "center_u_km": (0, 300),
             "speed_ratio": (0.7, 1.1),
+            "spreading_time_s": (7200, 18000),
         }
         for field, (lower, upper) in expected_ranges.items():
             assert f"0.{field}" in ranges
@@ -135,16 +299,6 @@ class TestConfigResolution:
             assert samples.dims == ("trial",)
             assert np.all(samples.values >= lower)
             assert np.all(samples.values <= upper)
-
-        assert "0.spreading_epsilon" in ranges
-        epsilon = envelope.sigma_u_km / (
-            envelope.speed_ratio
-            * scenario.sources[0].wave.wavelength_km
-            / scenario.sources[0].wave.period_s
-            * envelope.spreading_time_s
-        )
-        assert np.all(epsilon.values >= 0.1)
-        assert np.all(epsilon.values <= 0.3)
 
     def test_random_field_envelope_resolved_from_config(self, grid_cfg):
         """Verify random-field parameters resolve and sample per trial."""
@@ -166,8 +320,6 @@ class TestConfigResolution:
                                     "correlation_length_km": [300, 600],
                                     "correlation_time_s": [1800, 3600],
                                     "coverage": 0.4,
-                                    "motion": "propagating",
-                                    "seed": 7,
                                 },
                             }
                         ]
@@ -182,44 +334,12 @@ class TestConfigResolution:
         import gnss_tid.simulate as sim
 
         assert isinstance(envelope, sim.RandomFieldEnvelope)
-        assert envelope.motion == "propagating"
-        assert envelope.seed == 7
+        assert np.unique(envelope.seed).size == cfg.n_trials
+        assert envelope.seed.dtype == np.uint64
         assert "0.correlation_length_km" in ranges
         assert "0.correlation_time_s" in ranges
         assert envelope.correlation_length_km.dims == ("trial",)
         assert envelope.correlation_time_s.dims == ("trial",)
-
-    def test_excessive_spreading_logs_warning(self, grid_cfg, caplog):
-        """Verify excessive longitudinal spreading is reported to callers."""
-        cfg = OmegaConf.merge(
-            grid_cfg,
-            OmegaConf.create(
-                {
-                    "n_trials": 1,
-                    "scenario": {
-                        "sources": [
-                            {
-                                "wave": {
-                                    "type": "planar",
-                                    "wavelength_km": 300,
-                                    "period_min": 30,
-                                    "direction_deg": 0,
-                                },
-                                "envelope": {
-                                    "type": "gaussian",
-                                    "sigma_u_km": 350,
-                                    "speed_ratio": 0.9,
-                                    "spreading_time_s": 1800,
-                                },
-                            }
-                        ]
-                    },
-                }
-            ),
-        )
-        with caplog.at_level("WARNING", logger=synthetic_exp.LOGGER.name):
-            synthetic_exp._resolve_scenario(cfg, np.datetime64("2025-01-01"))
-        assert "longitudinal spreading ratio epsilon" in caplog.text
 
     def test_smoke_config_scalar_parameters(self, smoke_cfg):
         """Verify the smoke config resolves a well-resolved scalar source."""
@@ -231,31 +351,13 @@ class TestConfigResolution:
         assert wave.period_s == 1800.0
         assert not ranges
 
-    def test_circular_alias_resolved(self, grid_cfg):
-        """Verify the spherical alias resolves to a CircularWave."""
-        cfg = OmegaConf.merge(
-            grid_cfg,
-            OmegaConf.create(
-                {
-                    "scenario": {
-                        "sources": [
-                            {
-                                "wave": {
-                                    "type": "spherical",
-                                    "wavelength_km": 300,
-                                    "period_min": 30,
-                                }
-                            }
-                        ]
-                    }
-                }
-            ),
-        )
-        reference_time = np.datetime64("2025-01-01T00:00:00")
-        scenario, _ = synthetic_exp._resolve_scenario(cfg, reference_time)
-        import gnss_tid.simulate as sim
-
-        assert isinstance(scenario.sources[0].wave, sim.CircularWave)
+    def test_removed_alias(self, grid_cfg):
+        """Reject the old alias in grid_cfg; returns None."""
+        grid_cfg.scenario.sources[0].wave.type = "spherical"
+        with pytest.raises(ValueError, match="unknown wave type"):
+            synthetic_exp._resolve_scenario(
+                grid_cfg, np.datetime64(grid_cfg.reference_time)
+            )
 
     def test_random_spatial_sampler_resolved(self, grid_cfg):
         """Verify the YAML random spatial sampler resolves its parameters."""
@@ -319,17 +421,14 @@ class TestConfigResolution:
         synthetic_exp.main.__wrapped__(cfg)
         assert called == ["random_spatial"]
 
-    def test_legacy_wave_type_fallback(self, grid_cfg):
-        """Verify the flat wave_type fallback builds the legacy preset."""
-        cfg = OmegaConf.merge(
-            grid_cfg, OmegaConf.create({"scenario": None, "wave_type": "spherical"})
-        )
-        reference_time = np.datetime64("2025-01-01T00:00:00")
-        scenario, ranges = synthetic_exp._resolve_scenario(cfg, reference_time)
-        assert ranges == {}
-        import gnss_tid.simulate as sim
-
-        assert isinstance(scenario.sources[0].wave, sim.CircularWave)
+    def test_require_sources(self, grid_cfg):
+        """Reject flat wave_type in grid_cfg; returns None."""
+        grid_cfg.scenario = None
+        grid_cfg.wave_type = "planar"
+        with pytest.raises(ValueError, match=r"scenario\.sources"):
+            synthetic_exp._resolve_scenario(
+                grid_cfg, np.datetime64(grid_cfg.reference_time)
+            )
 
     def test_flat_cli_overrides_effective(self, grid_cfg):
         """Verify flat CLI overrides change effective settings."""
@@ -362,39 +461,41 @@ class TestConfigResolution:
             (src.envelope.center_u_km, 0, 300),
         ):
             np.testing.assert_array_equal(value, rng.uniform(lo, hi, grid_cfg.n_trials))
-        rng.uniform(0.1, 0.3, grid_cfg.n_trials)
+        np.testing.assert_array_equal(
+            src.envelope.spreading_time_s, rng.uniform(7200, 18000, grid_cfg.n_trials)
+        )
         np.testing.assert_array_equal(
             src.amplitude_tecu, rng.uniform(0.2, 0.4, grid_cfg.n_trials)
         )
 
-    def test_fixed_spreading(self, grid_cfg):
-        """Verify scalar epsilon for sampled waves in grid_cfg. Returns None."""
-        env = grid_cfg.scenario.sources[0].envelope
-        env.spreading_epsilon = 0.2
-        ref = np.datetime64(grid_cfg.reference_time)
-        fixed, _ = synthetic_exp._resolve_scenario(grid_cfg, ref)
-        env.spreading_epsilon = [0.2, 0.2]
-        sampled, _ = synthetic_exp._resolve_scenario(grid_cfg, ref)
-        xr.testing.assert_identical(
-            fixed.sources[0].envelope.spreading_time_s,
-            sampled.sources[0].envelope.spreading_time_s,
-        )
-        env.spreading_time_s = 600
-        with pytest.raises(ValueError, match="cannot both"):
-            synthetic_exp._resolve_scenario(grid_cfg, ref)
-
-    def test_incompatible_spreading(self, grid_cfg):
-        """Reject spreading for random fields in the grid_cfg fixture. Returns None."""
+    @pytest.mark.parametrize("option", ["motion", "seed", "spreading_time_s"])
+    def test_invalid_random_options(self, grid_cfg, option):
+        """Reject obsolete or unrelated option in grid_cfg; returns None."""
         grid_cfg.scenario.sources[0].envelope = {
             "type": "random_field",
             "correlation_length_km": 100,
             "correlation_time_s": 500,
-            "spreading_epsilon": 0.2,
+            option: 1,
         }
-        with pytest.raises(ValueError, match="Gaussian"):
+        with pytest.raises(ValueError, match=option):
             synthetic_exp._resolve_scenario(
                 grid_cfg, np.datetime64(grid_cfg.reference_time)
             )
+
+    def test_gaussian_options(self, grid_cfg):
+        """Check required transverse width and sole timescale in grid_cfg; returns None."""
+        env = grid_cfg.scenario.sources[0].envelope
+        ref = np.datetime64(grid_cfg.reference_time)
+        env.spreading_time_s = 600
+        scene, _ = synthetic_exp._resolve_scenario(grid_cfg, ref)
+        assert scene.sources[0].envelope.spreading_time_s == 600
+        env.spreading_epsilon = 0.2
+        with pytest.raises(ValueError, match="spreading_epsilon"):
+            synthetic_exp._resolve_scenario(grid_cfg, ref)
+        del env.spreading_epsilon
+        del env.sigma_v_km
+        with pytest.raises(ValueError, match="sigma_v_km"):
+            synthetic_exp._resolve_scenario(grid_cfg, ref)
 
 
 class TestDetectorViewValidation:

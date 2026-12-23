@@ -1,5 +1,5 @@
 # @package _global_
-# Keep the source, seed, schedule and pixel spacing of the clean reference.
+# Match the source, noise SD, schedule and pixel spacing of the direct grid.
 defaults:
   - packet
   - _self_
@@ -12,8 +12,6 @@ sampler:
   correlation_length_km: 180
   correlation_time_s: 750
   contrast: 1.1
-noise:
-  std_tecu: 0.015
 image:
   image_maker:
     _target_: gnss_tid.image.ScipyRbfImageMaker

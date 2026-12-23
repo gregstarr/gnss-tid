@@ -1,15 +1,16 @@
-# Run all five examples with --config-name exp_demo -m or one with demo=rings.
+# Run all four examples with --config-name exp_demo -m or one with demo=rings.
 defaults:
   - client: laptop
   - experiment: default
   - _self_
   - demo: packet
 
-n_trials: 2
+n_trials: 6
 generation_batch_size: 2
 debug_plot: true
 noise:
   std_tecu: null
+  snr_db: [0, 25]  # uniform draw in dB per trial, source 0 at unit gain
 
 # Twenty-one frames spanning two or more periods of most demonstration waves.
 sampler:
@@ -19,7 +20,7 @@ sampler:
 hydra:
   sweeper:
     params:
-      demo: packet,rings,crossing,irregular,orbit
+      demo: packet,rings,crossing,irregular
   sweep:
     dir: ${output.root}/hydra/${now:%Y%m%d_%H%M%S}
     subdir: ${hydra.job.num}_${output.experiment_id}

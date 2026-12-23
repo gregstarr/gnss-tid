@@ -1,0 +1,24 @@
+# @package _global_
+# Randomize the origin as well as the heading so tracks need not cross (0, 0).
+defaults:
+  - recorded
+  - _self_
+
+scenario:
+  sources:
+    - wave:
+        type: planar
+        wavelength_km: [130, 340]
+        period_min: [14, 32]
+        direction_deg: [0, 360]
+        center_x_km: [-670, 670]
+        center_y_km: [-780, 820]
+        phase_rad: [-3.14159265, 3.14159265]
+        amplitude_tecu: [0.08, 0.35]
+      envelope:
+        type: gaussian
+        sigma_u_km: [100, 185]
+        sigma_v_km: [80, 180]
+        center_u_km: [-210, 45]
+        speed_ratio: [0.50, 0.85]
+        spreading_time_s: [3600, 7200]

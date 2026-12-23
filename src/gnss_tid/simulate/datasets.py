@@ -18,6 +18,22 @@ from .physics import (
 )
 
 
+def _record_noise(data: xr.Dataset, field: xr.DataArray) -> None:
+    """Keep the measurement noise level through grid and point reconstruction.
+
+    Args:
+        data: Output image and density on (trial, time, y, x) with global trial IDs.
+        field: Input dTEC on the same grid or (trial, obs) with matching trial IDs.
+
+    Returns:
+        None. Sets noise_std_tecu on data as a trial coordinate or scalar attribute.
+    """
+    if "noise_std_tecu" in field.coords:
+        data.coords["noise_std_tecu"] = field.noise_std_tecu.variable
+    else:
+        data.attrs["noise_std_tecu"] = field.attrs.get("noise_std_tecu", 0.0)
+
+
 def build_grid_dataset(
     samples: GridSamples,
     field: xr.DataArray,
@@ -66,10 +82,10 @@ def build_grid_dataset(
         },
     )
     data = _attach_truth(data, scenario)
+    _record_noise(data, field)
     data.attrs.update(
         sampler_type="grid",
         scenario_reference_time=str(scenario.reference_time),
-        noise_std_tecu=field.attrs.get("noise_std_tecu", 0.0),
     )
     if samples.cell_area_km2 is not None:
         data.attrs["grid_cell_area_km2"] = samples.cell_area_km2
@@ -106,7 +122,7 @@ def _attach_truth(data: xr.Dataset, scenario: Scenario) -> xr.Dataset:
     Returns:
         Dataset with per-source truth coordinates on ``(trial, source)``:
         wave type, wavelength (km), period (seconds), phase (rad),
-        direction (rad, planar), center (km), amplitude (TECU), envelope
+        direction (rad, planar), packet bearing (rad), center (km), amplitude (TECU), envelope
         parameters, and random-field correlation scales. The unsigned
         random_field_seed is meaningful only for RandomFieldEnvelope sources.
         Aliases lam (km),
@@ -164,12 +180,11 @@ def _attach_truth(data: xr.Dataset, scenario: Scenario) -> xr.Dataset:
             type(env).__name__ if env is not None else "None"
         )
         if isinstance(env, GaussianEnvelope):
-            fields.setdefault("sigma_u_km", []).append(to_trial_indexed(env.sigma_u_km))
-            fields.setdefault("sigma_v_km", []).append(
-                to_trial_indexed(env.sigma_v_km)
-                if env.sigma_v_km is not None
-                else [np.nan] * len(trials)
+            fields.setdefault("packet_direction_rad", []).append(
+                to_trial_indexed(wave.direction_rad)
             )
+            fields.setdefault("sigma_u_km", []).append(to_trial_indexed(env.sigma_u_km))
+            fields.setdefault("sigma_v_km", []).append(to_trial_indexed(env.sigma_v_km))
             fields.setdefault("speed_ratio", []).append(to_trial_indexed(env.speed_ratio))
             fields.setdefault("center_u_km", []).append(to_trial_indexed(env.center_u_km))
             fields.setdefault("spreading_time_s", []).append(
@@ -179,6 +194,7 @@ def _attach_truth(data: xr.Dataset, scenario: Scenario) -> xr.Dataset:
             )
         else:
             for name in (
+                "packet_direction_rad",
                 "sigma_u_km",
                 "sigma_v_km",
                 "speed_ratio",
@@ -194,17 +210,15 @@ def _attach_truth(data: xr.Dataset, scenario: Scenario) -> xr.Dataset:
                 to_trial_indexed(env.correlation_time_s)
             )
             fields.setdefault("coverage", []).append(to_trial_indexed(env.coverage))
-            fields.setdefault("random_field_motion", []).append(env.motion)
         else:
             fields.setdefault("correlation_length_km", []).append([np.nan] * len(trials))
             fields.setdefault("correlation_time_s", []).append([np.nan] * len(trials))
             fields.setdefault("coverage", []).append([np.nan] * len(trials))
-            fields.setdefault("random_field_motion", []).append("None")
         # A NaN sentinel promotes mixed scenarios to float and rounds seeds
         # above 2**53. Envelope type already identifies absent seeds.
         seed = env.seed if isinstance(env, RandomFieldEnvelope) else 0
         fields.setdefault("random_field_seed", []).append(
-            np.full(len(trials), seed, dtype=np.uint64)
+            xr.broadcast(xr.DataArray(seed).astype(np.uint64), trial_axis)[0]
         )
         fields.setdefault("amplitude_tecu", []).append(
             to_trial_indexed(source.amplitude_tecu)
@@ -215,6 +229,7 @@ def _attach_truth(data: xr.Dataset, scenario: Scenario) -> xr.Dataset:
         "period_s": "s",
         "phase_rad": "rad",
         "direction_rad": "rad",
+        "packet_direction_rad": "rad",
         "center_x_km": "km",
         "center_y_km": "km",
         "sigma_u_km": "km",
@@ -494,9 +509,9 @@ def build_gnss_dataset(
     data.attrs.update(
         {name: value for name, value in field.attrs.items() if name.startswith("rng_")}
     )
+    _record_noise(data, field)
     data.attrs.update(
         scenario_reference_time=str(scenario.reference_time),
-        noise_std_tecu=field.attrs.get("noise_std_tecu", 0.0),
         image_window=window,
         image_step=step,
     )

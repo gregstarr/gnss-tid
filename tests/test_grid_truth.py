@@ -11,6 +11,97 @@ from gnss_tid.simulate.storage import write_batch
 REF = np.datetime64("2025-01-01T00:00:00")
 
 
+def test_packet_bearing_and_radial_phase():
+    """Verify shared Gaussian geometry and historical ring replay.
+
+    Takes no inputs and returns None. Checks two equally distant pixels with
+    different bearings and the direction at the circular source origin.
+    """
+    samples = sim.GridSampler(REF, REF, 60, (-100, 100), (-100, 100), 100).sample(REF)
+    env = sim.GaussianEnvelope(30, 50, center_u_km=100)
+    scene = sim.Scenario(
+        tuple(
+            sim.Source(wave(200, 600, direction_rad=np.pi / 2), env, 1)
+            for wave in (sim.PlanarWave, sim.CircularWave)
+        ),
+        REF,
+    )
+    field = sim.AnalyticalTECForwardModel(scene, [0]).measure(samples)
+    images = sim.build_grid_dataset(samples, field, scene)
+    truth = sim.grid_truth(images).compute()
+    np.testing.assert_allclose(truth.clean_dtec, field, atol=1e-12)
+    np.testing.assert_allclose(truth.envelope.sel(source=0), truth.envelope.sel(source=1))
+    circular = truth.sel(source=1)
+    north = circular.sel(x=0, y=100)
+    east = circular.sel(x=100, y=0)
+    np.testing.assert_allclose(north.phase_rad, east.phase_rad)
+    np.testing.assert_allclose(north.envelope, 1)
+    assert east.envelope.item() < 0.01
+    np.testing.assert_allclose(east.direction_rad, 0)
+    assert np.isnan(circular.direction_rad.sel(x=0, y=0).item())
+    old = images.sel(source=[1]).drop_vars("packet_direction_rad")
+    old = old.assign_coords(
+        random_field_motion=(("trial", "source"), [["None"]]),
+        sigma_v_km=(("trial", "source"), [[np.nan]]),
+    )
+    np.testing.assert_allclose(sim.grid_truth(old).envelope.sel(x=100, y=0), 1)
+
+
+def test_legacy_crossing_float_seed():
+    """Replay an early crossing run with NaN for the unmodulated carrier's seed.
+
+    Takes no inputs and returns None. Checks that the fixed seed and moving
+    packet coordinates reproduce the original random gain at a later time.
+    """
+    samples = sim.GridSampler(
+        REF, REF + np.timedelta64(60, "s"), 60, (-10, 10), (-10, 10), 10
+    ).sample(REF)
+    env = sim.RandomFieldEnvelope(100, 600, seed=73)
+    scene = sim.Scenario(
+        (
+            sim.Source(sim.PlanarWave(200, 1200), env, 1),
+            sim.Source(sim.PlanarWave(300, 900, np.pi / 2), None, 1),
+        ),
+        REF,
+    )
+    field = sim.AnalyticalTECForwardModel(scene, [0]).measure(samples)
+    images = sim.build_grid_dataset(samples, field, scene).assign_coords(
+        random_field_motion=(("trial", "source"), [["propagating", "None"]]),
+        random_field_seed=(("trial", "source"), [[73.0, np.nan]]),
+    )
+    gain = sim.grid_truth(images).envelope.sel(source=0, x=0, y=0).isel(time=1)
+    np.testing.assert_allclose(gain, env.amplitude(-10, 0, 60))
+
+
+def test_derived_fields_survive_chunking_and_selection():
+    """Check independent fields, seed stability and truth replay.
+
+    Takes no inputs and returns None. Changes trial order and chunk size
+    while keeping each trial's source identities and global seed fixed.
+    """
+    env = sim.RandomFieldEnvelope(100, 600)
+    source = sim.Source(sim.CircularWave(200, 1200), env, 1)
+    template = sim.Scenario((source, source), REF)
+    scene = sim.sample_parameters(template, 4, 42)
+    seeds = np.stack([s.envelope.seed for s in scene.sources])
+    assert np.unique(seeds).size == 8
+    np.testing.assert_array_equal(
+        seeds[0], sim.sample_parameters(template, 6, 42).sources[0].envelope.seed[:4]
+    )
+    samples = sim.GridSampler(
+        REF, REF + np.timedelta64(60, "s"), 60, (-10, 10), (-10, 10), 10
+    ).sample(REF)
+    field = sim.AnalyticalTECForwardModel(
+        scene, [3, 1], sim.ChunkPolicy(trial=2)
+    ).measure(samples)
+    images = sim.build_grid_dataset(samples, field, scene)
+    truth = sim.grid_truth(images).compute()
+    np.testing.assert_allclose(truth.clean_dtec, field)
+    assert not np.allclose(truth.envelope.sel(trial=3), truth.envelope.sel(trial=1))
+    one = sim.AnalyticalTECForwardModel(scene, [1]).measure(samples)
+    np.testing.assert_allclose(one, field.sel(trial=[1]))
+
+
 def test_truth_replays_mixed_sources_after_append(tmp_path):
     """Compare grid truth with the noiseless forward model.
 
@@ -40,7 +131,15 @@ def test_truth_replays_mixed_sources_after_append(tmp_path):
             sim.Source(sim.CircularWave(350, 1800), None, 0.25),
             sim.Source(
                 sim.PlanarWave(2 * widths, 900, 1.3, center_km=(1, -2)),
-                sim.RandomFieldEnvelope(100, 240, 0.25, "propagating", seed=2**63 + 21),
+                sim.RandomFieldEnvelope(
+                    100,
+                    240,
+                    0.25,
+                    seed=xr.DataArray(
+                        np.array([2**63 + 21, 42], dtype=np.uint64),
+                        coords=[("trial", [2, 9])],
+                    ),
+                ),
                 0.15,
             ),
         ),
@@ -88,7 +187,14 @@ def test_truth_replays_mixed_sources_after_append(tmp_path):
 
 
 @pytest.mark.parametrize(
-    "amplitude,noise,db", [(1, 0, np.inf), (0, 1, -np.inf), (0, 0, np.nan)]
+    "amplitude,noise,db",
+    [
+        (1, 0, np.inf),
+        (0, 1, -np.inf),
+        (0, 0, np.nan),
+        (-1e-240, 1, -4800 - 10 * np.log10(2)),
+        (1e-240, 0, np.inf),
+    ],
 )
 def test_single_source_snr_limits(amplitude, noise, db):
     """Check the SNR limits of an unmodulated cosine.

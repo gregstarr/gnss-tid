@@ -1,6 +1,5 @@
 """Lazy compact-parameter physics, broadcasting, and truth contracts."""
 
-import dask
 import dask.array as da
 import numpy as np
 import pytest
@@ -29,9 +28,7 @@ def parameter(values, labels=(9, 2, 17), chunks=1):
 
 
 @pytest.mark.parametrize("geometry", ["planar", "circular"])
-@pytest.mark.parametrize(
-    "envelope", ["none", "gaussian", "random_stationary", "random_propagating"]
-)
+@pytest.mark.parametrize("envelope", ["none", "gaussian", "random"])
 @pytest.mark.parametrize("chunks", [1, 3])
 def test_physics_backends_preserve_scientific_values(geometry, envelope, chunks):
     """Compare eager, raw Dask, and named Dask source sums without execution at assembly."""
@@ -45,11 +42,8 @@ def test_physics_backends_preserve_scientific_values(geometry, envelope, chunks)
         env = simulate.GaussianEnvelope(
             90.0, 140.0, speed_ratio=0.7, spreading_time_s=400.0
         )
-    elif envelope.startswith("random"):
-        motion = "propagating" if envelope.endswith("propagating") else "stationary"
-        env = simulate.RandomFieldEnvelope(
-            90.0, 400.0, coverage=0.35, motion=motion, seed=21
-        )
+    elif envelope == "random":
+        env = simulate.RandomFieldEnvelope(90.0, 400.0, coverage=0.35, seed=21)
     scenario = simulate.Scenario(
         (simulate.Source(wave, env, -2.0), simulate.Source(wave, None, 0.3)), REF
     )
@@ -114,12 +108,12 @@ def test_raw_backend_detects_every_lazy_input(lazy_axis):
         (lambda p: simulate.PlanarWave(100.0, 100.0, phase_rad=p), "phase_rad"),
         (lambda p: simulate.CircularWave(100.0, 100.0, phase_rad=p), "phase_rad"),
         (lambda p: simulate.CircularWave(100.0, 100.0, center_km=(p, 0.0)), "center_km"),
-        (lambda p: simulate.GaussianEnvelope(p), "sigma_u_km"),
+        (lambda p: simulate.GaussianEnvelope(p, 100), "sigma_u_km"),
         (lambda p: simulate.GaussianEnvelope(100.0, sigma_v_km=p), "sigma_v_km"),
-        (lambda p: simulate.GaussianEnvelope(100.0, speed_ratio=p), "speed_ratio"),
-        (lambda p: simulate.GaussianEnvelope(100.0, center_u_km=p), "center_u_km"),
+        (lambda p: simulate.GaussianEnvelope(100.0, 100, speed_ratio=p), "speed_ratio"),
+        (lambda p: simulate.GaussianEnvelope(100.0, 100, center_u_km=p), "center_u_km"),
         (
-            lambda p: simulate.GaussianEnvelope(100.0, spreading_time_s=p),
+            lambda p: simulate.GaussianEnvelope(100.0, 100, spreading_time_s=p),
             "spreading_time_s",
         ),
         (lambda p: simulate.RandomFieldEnvelope(p, 100.0), "correlation_length_km"),
@@ -155,7 +149,7 @@ def test_selected_trials_never_execute_unrequested_parameter_blocks():
             center_km=(parameter([1.0, 2.0, 3.0]), 0.0),
         )
         env = simulate.GaussianEnvelope(
-            parameter([50.0, 60.0, 70.0]), speed_ratio=parameter([0.0, 0.5, 0.8])
+            parameter([50.0, 60.0, 70.0]), 90, speed_ratio=parameter([0.0, 0.5, 0.8])
         )
         scenario = simulate.Scenario(
             (simulate.Source(wave, env, parameter([-1.0, 2.0, -3.0])),), REF
@@ -176,7 +170,7 @@ def test_selected_trials_never_execute_unrequested_parameter_blocks():
                         center_km=([1.0, 2.0, 3.0][i], 0.0),
                     ),
                     simulate.GaussianEnvelope(
-                        [50.0, 60.0, 70.0][i], speed_ratio=[0.0, 0.5, 0.8][i]
+                        [50.0, 60.0, 70.0][i], 90, speed_ratio=[0.0, 0.5, 0.8][i]
                     ),
                     [-1.0, 2.0, -3.0][i],
                 ),
@@ -291,7 +285,6 @@ def test_random_field_compact_parameters_evaluate_by_trial():
                     parameter([80.0, 90.0, 100.0]),
                     parameter([200.0, 250.0, 300.0]),
                     coverage=parameter([0.2, 0.4, 0.6]),
-                    motion="propagating",
                     seed=31,
                 ),
                 -2.0,
@@ -308,7 +301,6 @@ def test_random_field_compact_parameters_evaluate_by_trial():
             [80.0, 90.0, 100.0][index],
             [200.0, 250.0, 300.0][index],
             coverage=[0.2, 0.4, 0.6][index],
-            motion="propagating",
             seed=31,
         )
         reference = simulate.Scenario(
@@ -324,7 +316,7 @@ def test_random_envelope_keeps_feature_sum_inside_each_chunk():
     Returns:
         None. Compares the computed DataArray with a direct NumPy evaluation.
     """
-    env = simulate.RandomFieldEnvelope(100, 500, motion="propagating", seed=7)
+    env = simulate.RandomFieldEnvelope(100, 500, seed=7)
     x = np.arange(12.0)
     y = np.arange(6.0)
     t = np.arange(5.0) * 60
@@ -332,11 +324,10 @@ def test_random_envelope_keeps_feature_sum_inside_each_chunk():
         xr.DataArray(x, dims="x").chunk(x=4),
         xr.DataArray(y, dims="y").chunk(y=3),
         xr.DataArray(t, dims="time").chunk(time=2),
-        phase_speed=0.2,
     ).transpose("time", "y", "x")
     assert result.data.numblocks == (3, 2, 3)
     assert len(result.data.dask) < 40 * result.data.npartitions
-    expected = env.amplitude(x, y[:, None], t[:, None, None], phase_speed=0.2)
+    expected = env.amplitude(x, y[:, None], t[:, None, None])
     np.testing.assert_allclose(result.compute(), expected, rtol=1e-12, atol=1e-12)
 
 
@@ -413,7 +404,7 @@ def test_truth_is_lazy_and_selects_global_labels_with_aliases():
     np.testing.assert_allclose(result.coverage[:, 0], [0.4, 0.2])
     assert result.wave_type.dims == ("trial", "source")
     assert result.wave_type[0, 0].item() == "PlanarWave"
-    assert result.random_field_motion[0, 0].item() == "stationary"
+    assert "random_field_motion" not in result.coords
     assert result.amplitude_tecu.attrs["units"] == "TECU"
     assert result.tau.attrs["units"] == "minutes"
 
@@ -427,7 +418,9 @@ def test_truth_multisource_and_zero_source_metadata():
         (
             simulate.Source(simulate.PlanarWave(300.0, 600.0), None, -1.0),
             simulate.Source(
-                simulate.CircularWave(400.0, 900.0), simulate.GaussianEnvelope(50.0), 2.0
+                simulate.CircularWave(400.0, 900.0),
+                simulate.GaussianEnvelope(50.0, 60),
+                2.0,
             ),
         ),
         REF,
@@ -450,7 +443,7 @@ def test_no_revalidation_during_selection_or_expansion(monkeypatch):
         (
             simulate.Source(
                 simulate.PlanarWave(parameter([200.0, 300.0, 400.0]), 600.0),
-                simulate.GaussianEnvelope(parameter([50.0, 60.0, 70.0])),
+                simulate.GaussianEnvelope(parameter([50.0, 60.0, 70.0]), 100),
                 1.0,
             ),
         ),
@@ -469,16 +462,6 @@ def test_no_revalidation_during_selection_or_expansion(monkeypatch):
         xr.DataArray(da.arange(12, chunks=3), dims="obs"), 0.0, 0.0
     )
     assert result.compute().shape == (2, 12)
-
-
-def test_circular_transverse_preserves_nonfinite_behavior():
-    """Lazy transverse coordinates preserve legacy zero-times-radius NaNs."""
-    wave = simulate.CircularWave(300.0, 600.0)
-    with np.errstate(invalid="ignore"):
-        u, v = wave.uv(da.from_array([0.0, np.nan, np.inf], chunks=1), 0.0)
-        actual_u, actual_v = dask.compute(u, v, scheduler="synchronous")
-    np.testing.assert_allclose(actual_u, [0.0, np.nan, np.inf])
-    np.testing.assert_allclose(actual_v, [0.0, np.nan, np.nan])
 
 
 def test_same_seed_random_envelopes_share_realization_across_trials():
@@ -523,7 +506,7 @@ def test_grid_preserves_trial_chunks_and_compact_spatial_transform(monkeypatch):
     Returns:
         None. Checks dimensions and intermediate trial chunks before output rechunking.
     """
-    original = simulate.PlanarWave.uv
+    original = simulate.physics.packet_axes
     axes = []
 
     def observe(wave, x, y):
@@ -540,7 +523,7 @@ def test_grid_preserves_trial_chunks_and_compact_spatial_transform(monkeypatch):
         axes.append((x.dims, y.dims))
         return original(wave, x, y)
 
-    monkeypatch.setattr(simulate.PlanarWave, "uv", observe)
+    monkeypatch.setattr(simulate.physics, "packet_axes", observe)
     scene = simulate.Scenario(
         (simulate.Source(simulate.PlanarWave(300, 1800), None, 1.0),), REF
     )

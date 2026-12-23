@@ -1,0 +1,26 @@
+# @package _global_
+# Curved wave packets with fixed amplitude.
+defaults:
+  - rings
+  - _self_
+
+output:
+  experiment_id: rings_varied
+scenario:
+  sources:
+    - wave:
+        type: circular
+        direction_deg: [0, 360]
+        center_x_km: [-250, 250]
+        center_y_km: [-250, 250]
+        wavelength_km: [135, 240]
+        period_min: [15, 24]
+        phase_rad: [-3.14159265, 3.14159265]
+        amplitude_tecu: 0.2
+      envelope:
+        type: gaussian
+        sigma_u_km: [55, 115]
+        sigma_v_km: [120, 240]
+        center_u_km: [0, 600]
+        speed_ratio: [0.55, 0.9]
+        spreading_time_s: [1800, 4200]

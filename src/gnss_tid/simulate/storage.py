@@ -4,6 +4,7 @@ import logging
 import uuid
 from datetime import datetime
 from pathlib import Path
+from time import sleep
 
 import numpy as np
 import xarray
@@ -138,4 +139,14 @@ def publish_completion(
         status="complete",
         estimated=estimated,
     ).to_zarr(pending_status, mode="w-", zarr_format=3)
+    # Windows can deny a directory rename while a reader briefly holds a
+    # newly written file open. Retry only the atomic rename, never the write.
+    for delay in (0.05, 0.1, 0.2, 0.4):
+        try:
+            pending_status.rename(status_path)
+            return
+        except PermissionError as error:
+            if getattr(error, "winerror", None) not in (5, 32) or status_path.exists():
+                raise
+            sleep(delay)
     pending_status.rename(status_path)

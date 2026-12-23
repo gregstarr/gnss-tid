@@ -4,6 +4,7 @@ import logging
 import shutil
 import uuid
 from contextlib import ExitStack
+from dataclasses import MISSING, fields
 from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -15,7 +16,7 @@ import xarray
 from omegaconf import ListConfig
 
 import gnss_tid.simulate
-from gnss_tid.simulate.physics import draw_parameter, with_spreading
+from gnss_tid.simulate.physics import draw_parameter, random_field_seeds
 from gnss_tid.simulate.storage import publish_completion, validate_axes, write_batch
 
 if TYPE_CHECKING:
@@ -28,13 +29,10 @@ LOGGER = logging.getLogger(__name__)
 def _resolve_scenario(cfg: DictConfig, reference_time: np.datetime64):
     """Resolve the analytical scenario from config.
 
-    Builds the scenario from explicit ``scenario.sources`` when supplied;
-    otherwise falls back to the legacy flat ``wave_type`` grid preset
-    (``planar`` or ``spherical``) with the historical parameter ranges.
     Per-trial [min, max] ranges are sampled from the parameter seed stream.
 
     Args:
-        cfg: Hydra config with ``scenario`` (or legacy ``wave_type``),
+        cfg: Hydra config with ``scenario.sources``,
             ``n_trials``, and ``seed``.
         reference_time: Scenario epoch (UTC, timezone-naive).
 
@@ -44,35 +42,24 @@ def _resolve_scenario(cfg: DictConfig, reference_time: np.datetime64):
         ``"{source}.{field}"`` keys to [min, max] pairs.
 
     Raises:
-        ValueError: If neither explicit sources nor a known legacy
-            ``wave_type`` is configured.
+        ValueError: If the source list is missing or obsolete options are used.
     """
     sources_cfg = (cfg.get("scenario") or {}).get("sources")
-    if sources_cfg is not None:
-        rng = np.random.default_rng(int(cfg.seed))
-        ranges = {}
-        sources = tuple(
-            _resolve_source(src, index, int(cfg.n_trials), rng, ranges)
-            for index, src in enumerate(sources_cfg)
-        )
-        scenario = gnss_tid.simulate.Scenario(sources, reference_time)
-        _warn_excessive_spreading(scenario)
-        return scenario, ranges
-
-    wave_type = str(cfg.wave_type)
-    if wave_type == "spherical":
-        wave = gnss_tid.simulate.CircularWave(300.0, 1800.0, center_km=(0.0, 0.0))
-    elif wave_type == "planar":
-        wave = gnss_tid.simulate.PlanarWave(300.0, 1800.0)
-    else:
-        raise ValueError(f"unknown legacy wave_type: {wave_type}")
-    scenario = gnss_tid.simulate.Scenario(
-        (gnss_tid.simulate.Source(wave, None, 1.0),), reference_time
+    if sources_cfg is None or "wave_type" in cfg:
+        raise ValueError("Set scenario.sources explicitly; use [] for noise only")
+    seed = int(cfg.seed)
+    rng = np.random.default_rng(seed)
+    ranges = {}
+    sources = tuple(
+        _resolve_source(src, index, int(cfg.n_trials), rng, ranges, seed)
+        for index, src in enumerate(sources_cfg)
     )
-    return scenario, {}
+    return gnss_tid.simulate.Scenario(sources, reference_time), ranges
 
 
-def _resolve_source(src: DictConfig, index: int, n_trials: int, rng, ranges: dict):
+def _resolve_source(
+    src: DictConfig, index: int, n_trials: int, rng, ranges: dict, seed: int
+):
     """Construct one wave packet, drawing parameters in reproducible order.
 
     Args:
@@ -81,10 +68,11 @@ def _resolve_source(src: DictConfig, index: int, n_trials: int, rng, ranges: dic
         n_trials: Number of global trial labels.
         rng: Experiment parameter generator.
         ranges: Mapping updated with the source's sampled bounds in model units.
+        seed: Root seed for independent per-source, per-trial random fields.
 
     Returns:
         A Source containing scalars or DataArrays on (trial,) with labels
-        0..n_trials-1. The draw order is wave, envelope, spreading, amplitude.
+        0..n_trials-1. The draw order is wave, envelope, amplitude.
     """
 
     def parameter(name, value, convert=float):
@@ -116,89 +104,51 @@ def _resolve_source(src: DictConfig, index: int, n_trials: int, rng, ranges: dic
             parameter("center_y_km", w.get("center_y_km", 0)),
         ),
     }
-    if w.type == "planar":
-        direction = parameter(
-            "direction_rad", w.get("direction_deg", 0), lambda v: float(v) * np.pi / 180
+    env = src.get("envelope")
+    if (
+        w.type == "circular"
+        and "direction_deg" in w
+        and (not env or env.type != "gaussian")
+    ):
+        raise ValueError(
+            "Circular direction_deg specifies a Gaussian packet bearing only"
         )
-        wave = gnss_tid.simulate.PlanarWave(**common, direction_rad=direction)
-    elif w.type in ("spherical", "circular"):
+    common["direction_rad"] = parameter(
+        "direction_rad", w.get("direction_deg", 0), lambda v: float(v) * np.pi / 180
+    )
+    if w.type == "planar":
+        wave = gnss_tid.simulate.PlanarWave(**common)
+    elif w.type == "circular":
         wave = gnss_tid.simulate.CircularWave(**common)
     else:
         raise ValueError(f"unknown wave type: {w.type}")
 
-    env = src.get("envelope")
     envelope = None
-    if env and env.type == "gaussian":
-        envelope = gnss_tid.simulate.GaussianEnvelope(
-            sigma_u_km=parameter("sigma_u_km", env.sigma_u_km),
-            sigma_v_km=parameter("sigma_v_km", env.get("sigma_v_km")),
-            speed_ratio=parameter("speed_ratio", env.get("speed_ratio", 0.9)),
-            center_u_km=parameter("center_u_km", env.get("center_u_km", 0)),
-            spreading_time_s=parameter("spreading_time_s", env.get("spreading_time_s")),
-        )
-    elif env and env.type == "random_field":
-        envelope = gnss_tid.simulate.RandomFieldEnvelope(
-            correlation_length_km=parameter(
-                "correlation_length_km", env.correlation_length_km
-            ),
-            correlation_time_s=parameter("correlation_time_s", env.correlation_time_s),
-            coverage=parameter("coverage", env.get("coverage", 0.5)),
-            motion=str(env.get("motion", "stationary")),
-            seed=int(env.get("seed", 0)),
-        )
-    elif env:
-        raise ValueError(f"unknown envelope type: {env.type}")
-    if env and env.get("spreading_epsilon") is not None:
-        epsilon = parameter("spreading_epsilon", env.spreading_epsilon)
-        envelope = with_spreading(wave, envelope, epsilon)
+    if env:
+        envelope_class = {
+            "gaussian": gnss_tid.simulate.GaussianEnvelope,
+            "random_field": gnss_tid.simulate.RandomFieldEnvelope,
+        }.get(env.type)
+        if envelope_class is None:
+            raise ValueError(f"unknown envelope type: {env.type}")
+        # Draw numeric settings in model declaration order, independent of YAML order.
+        options = [f for f in fields(envelope_class) if f.name != "seed"]
+        extra = set(env) - {f.name for f in options} - {"type"}
+        if extra:
+            raise ValueError(f"Unsupported {env.type} envelope options: {sorted(extra)}")
+        settings = {}
+        for field in options:
+            if field.default is MISSING and env.get(field.name) is None:
+                raise ValueError(f"{env.type} requires {field.name}")
+            if field.name in env:
+                settings[field.name] = parameter(field.name, env[field.name])
+        if env.type == "random_field":
+            settings["seed"] = random_field_seeds(seed, index, n_trials)
+        envelope = envelope_class(**settings)
     amplitude = parameter("amplitude_tecu", w.get("amplitude_tecu"))
     return gnss_tid.simulate.Source(
         wave, envelope, 1.0 if amplitude is None else amplitude
     )
-
-
-def _warn_excessive_spreading(scenario: gnss_tid.simulate.Scenario) -> None:
-    """Warn when longitudinal spreading can overtake a moving packet's rear.
-
-    Args:
-        scenario: Resolved scenario whose source parameters may be scalar or
-            indexed by ``trial``.
-
-    Returns:
-        None. Emits a warning when a moving source has
-        ``sigma_u_km / (speed_ratio * wavelength_km / period_s * spreading_time_s)``
-        greater than 0.5.
-    """
-    for index, source in enumerate(scenario.sources):
-        envelope = source.envelope
-        if not isinstance(envelope, gnss_tid.simulate.GaussianEnvelope):
-            continue
-        if envelope.spreading_time_s is None:
-            continue
-        sigma_u, speed_ratio, wavelength, period, spreading_time = np.broadcast_arrays(
-            np.asarray(envelope.sigma_u_km, dtype=float),
-            np.asarray(envelope.speed_ratio, dtype=float),
-            np.asarray(source.wave.wavelength_km, dtype=float),
-            np.asarray(source.wave.period_s, dtype=float),
-            np.asarray(envelope.spreading_time_s, dtype=float),
-        )
-        moving = speed_ratio > 0
-        if not np.any(moving):
-            continue
-        epsilon = sigma_u[moving] / (
-            speed_ratio[moving]
-            * wavelength[moving]
-            / period[moving]
-            * spreading_time[moving]
-        )
-        maximum = float(np.max(epsilon))
-        if maximum > 0.5:
-            LOGGER.warning(
-                "source %d has longitudinal spreading ratio epsilon up to %.2f; "
-                "values above 0.5 can cause its rear envelope boundary to move backward",
-                index,
-                maximum,
-            )
 
 
 def _resolve_sampler(cfg: DictConfig, *, geometry_seed: int | None = None):
@@ -206,13 +156,12 @@ def _resolve_sampler(cfg: DictConfig, *, geometry_seed: int | None = None):
 
     Args:
         cfg: Hydra config with a ``sampler`` group (``grid``, ``real_gnss``,
-            ``orbit_gnss``, or ``random_spatial`` type).
+            or ``random_spatial`` type).
         geometry_seed: Derived seed for one simulated network, if supplied.
 
     Returns:
         A :class:`gnss_tid.simulate.GridSampler`,
         :class:`gnss_tid.simulate.RealGNSSSampler`, or
-        :class:`gnss_tid.simulate.OrbitGNSSSampler`, or
         :class:`gnss_tid.simulate.RandomSpatialSampler` configured from the
         sampler group.
 
@@ -262,22 +211,6 @@ def _resolve_sampler(cfg: DictConfig, *, geometry_seed: int | None = None):
             availability=str(cfg.sampler.get("availability", "geometry")),
             tec_column=cfg.sampler.get("tec_column"),
             timestamp_tolerance_s=float(cfg.sampler.get("timestamp_tolerance_s", 0.0)),
-        )
-    if sampler_type == "orbit_gnss":
-        receivers = cfg.sampler.get("receivers")
-        satellites = cfg.sampler.get("satellites")
-        return gnss_tid.simulate.OrbitGNSSSampler(
-            n_rx=int(cfg.sampler.get("n_rx", 20)),
-            n_sat=int(cfg.sampler.get("n_sat", 8)),
-            lat_range=tuple(cfg.sampler.get("lat_range", (35.0, 45.0))),
-            lon_range=tuple(cfg.sampler.get("lon_range", (-110.0, -100.0))),
-            el_min=float(cfg.sampler.get("el_min", 15.0)),
-            seed=geometry_seed,
-            receivers=np.asarray(receivers, dtype=float) if receivers else None,
-            satellites=np.asarray(satellites, dtype=float) if satellites else None,
-            start_time=cfg.sampler.get("start_time"),
-            end_time=cfg.sampler.get("end_time"),
-            cadence_s=float(cfg.sampler.get("cadence_s", 60.0)),
         )
     if sampler_type == "random_spatial":
         return gnss_tid.simulate.RandomSpatialSampler(
@@ -398,8 +331,6 @@ def _prepare_samples(
         Samples, initialized image maker (None for grids), and image epochs.
         Grid samples include time, x and y coordinates and t_seconds(time).
     """
-    from gnss_tid.coords import Local2D
-
     sampler = (
         _resolve_sampler(cfg)
         if seed is None
@@ -410,15 +341,7 @@ def _prepare_samples(
         return samples, None, np.asarray(samples.time)
 
     image_cfg = cfg.image
-    if cfg.sampler.type == "orbit_gnss":
-        proj = Local2D.from_geodetic(
-            float(np.mean(sampler.lat_range)),
-            float(np.mean(sampler.lon_range)),
-            float(image_cfg.get("reconstruction_height_km", 350.0)),
-        )
-        chunked = sampler.sample_chunked(reference_time, proj, chunks=policy)
-    else:
-        chunked = sampler.sample_chunked(reference_time, chunks=policy)
+    chunked = sampler.sample_chunked(reference_time, chunks=policy)
     samples = gnss_tid.simulate.prepare_geometry(chunked, client=client)
     stack.callback(samples.release)
     LOGGER.info(
@@ -455,7 +378,55 @@ def _prepare_samples(
     return samples, maker, epochs[: max(0, len(epochs) - window + 1) : step]
 
 
-def _generate_images(cfg, scenario, policy, labels, samples, image_maker):
+def _sample_noise(cfg, truth: xarray.Dataset) -> xarray.Dataset | None:
+    """Draw a uniform source-0 SNR in dB for each global trial ID.
+
+    Args:
+        cfg: Seeded experiment with noise.snr_db bounds or fixed noise.std_tecu.
+        truth: Labeled trial and source coordinates with amplitude_tecu(trial, source).
+
+    Returns:
+        Dataset with target_snr_db and noise_std_tecu coordinates on trial,
+        or None for fixed or disabled measurement noise.
+    """
+    noise = cfg.get("noise") or {}
+    bounds = noise.get("snr_db")
+    if bounds is None:
+        return None
+    if noise.get("std_tecu") is not None:
+        raise ValueError("Specify only one of noise.snr_db and noise.std_tecu")
+    bounds = np.asarray(bounds, dtype=float)
+    if bounds.shape != (2,) or not np.isfinite(bounds).all() or bounds[0] > bounds[1]:
+        raise ValueError("noise.snr_db requires finite ordered [min, max] bounds")
+    if not truth.sizes.get("source", 0):
+        raise ValueError("noise.snr_db requires a reference source")
+    # A dedicated SNR stream keeps paired runs aligned without reusing the
+    # wavelength, geometry or measurement noise draws.
+    targets = np.array(
+        [
+            np.random.default_rng(
+                np.random.SeedSequence(int(cfg.seed), spawn_key=(0x534E52, int(label)))
+            ).uniform(*bounds)
+            for label in truth.trial.values
+        ]
+    )
+    amplitude = abs(truth.amplitude_tecu.isel(source=0).values)
+    with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+        scales = amplitude / np.sqrt(2) * 10 ** (-targets / 20)
+    if not np.all(np.isfinite(scales) & (scales > 0)):
+        raise ValueError(
+            "noise.snr_db requires finite positive noise and nonzero amplitude"
+        )
+    return xarray.Dataset(
+        coords={
+            "trial": truth.trial.variable,
+            "target_snr_db": ("trial", targets, {"units": "dB", "reference_source": 0}),
+            "noise_std_tecu": ("trial", scales, {"units": "TECU"}),
+        }
+    )
+
+
+def _generate_images(cfg, scenario, policy, labels, samples, image_maker, noise_plan):
     """Simulate the trials associated with one set of coordinates.
 
     Args:
@@ -465,6 +436,7 @@ def _generate_images(cfg, scenario, policy, labels, samples, image_maker):
         labels: Global trial labels, one per independently generated network.
         samples: Prepared points or grid with time, x, y and t_seconds(time).
         image_maker: Initialized interpolator, or None for grid data.
+        noise_plan: Optional dataset with target_snr_db and noise_std_tecu on global trial IDs.
 
     Returns:
         Lazy dataset with image and density on (trial, time, y, x), corresponding
@@ -472,12 +444,14 @@ def _generate_images(cfg, scenario, policy, labels, samples, image_maker):
     """
     image_cfg = cfg.get("image") or {}
     sampler_type = cfg.sampler.type
-    noise_std = (cfg.get("noise") or {}).get("std_tecu")
     forward = gnss_tid.simulate.AnalyticalTECForwardModel(scenario, labels, chunks=policy)
     field = forward.measure(samples)
-    if noise_std is not None:
-        # Preserve the full original sample layout until noise is attached.
-        field = gnss_tid.simulate.add_noise(field, float(noise_std), int(cfg.seed) + 2)
+    if noise_plan is not None:
+        batch = noise_plan.sel(trial=labels)
+        noise_std = batch.noise_std_tecu
+    else:
+        noise_std = (cfg.get("noise") or {}).get("std_tecu")
+    field = gnss_tid.simulate.add_noise(field, noise_std, int(cfg.seed) + 2)
     if sampler_type == "grid":
         data = gnss_tid.simulate.build_grid_dataset(
             samples,
@@ -502,11 +476,12 @@ def _generate_images(cfg, scenario, policy, labels, samples, image_maker):
         rng_algorithm=gnss_tid.simulate.RNG_VERSION,
         rng_namespace="measurement:4",
         noise_seed=int(cfg.seed) + 2,
-        noise_std_tecu=0.0 if noise_std is None else float(noise_std),
         parameter_seed=int(cfg.seed),
         scenario_reference_time=str(scenario.reference_time),
         sampler_type=sampler_type,
     )
+    if noise_plan is not None:
+        data.coords["target_snr_db"] = batch.target_snr_db.variable
     if image_maker is not None:
         data.attrs["image_maker"] = str(image_cfg.image_maker._target_)
         if image_cfg.image_maker.get("neighbors") is not None:
@@ -572,7 +547,10 @@ def run_generation(
     truth = gnss_tid.simulate._attach_truth(
         xarray.Dataset(coords={"trial": trials}), scenario
     )
-    simulated = sampler_type in ("random_spatial", "orbit_gnss")
+    noise_plan = _sample_noise(cfg, truth)
+    if noise_plan is not None:
+        truth = truth.assign_coords(noise_plan.coords)
+    simulated = sampler_type == "random_spatial"
     if simulated:
         root = int(cfg.sampler.get("seed", cfg.seed))
         seeds = np.array(
@@ -608,7 +586,13 @@ def run_generation(
                         )
                         parts.append(
                             _generate_images(
-                                cfg, scenario, policy, np.array([label]), samples, maker
+                                cfg,
+                                scenario,
+                                policy,
+                                np.array([label]),
+                                samples,
+                                maker,
+                                noise_plan,
                             )
                         )
                     data = xarray.concat(
@@ -617,7 +601,9 @@ def run_generation(
                     del parts
                     data = data.assign_coords(geometry_seed=("trial", seeds[labels]))
                 else:
-                    data = _generate_images(cfg, scenario, policy, labels, samples, maker)
+                    data = _generate_images(
+                        cfg, scenario, policy, labels, samples, maker, noise_plan
+                    )
                 data.attrs["requires_completion_marker"] = True
                 write_batch(data, data_fn, first=start == 0)
                 del data
